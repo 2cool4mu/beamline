@@ -33,14 +33,15 @@ def test_benchmark_4_cooling_cell_absorber(artifacts_dir):
     """Two LiH absorbers of half the Table 5 thickness, one at each end, so the
     beam crosses one full absorber length per cell.
 
-    Predicted for 10 mm of the PDG LiH entry (rho = 0.82) at 200 MeV/c:
-      dE = 1.7145 MeV, X0 = 970.9 mm, x/X0 = 0.0103
-      transverse: cooling -0.970%, heating +0.247%, net -0.72%
-      longitudinal: sigma_E 11.680 -> 11.688 MeV (+0.065%)
-      RF: transit-time factor 0.652, gain 3.687 MeV, net +1.97 MeV per cell
+    The absorber is the Table 1 MICE 6Li-enriched LiH (rho = 0.69), as Table 5
+    specifies. Predicted for 10 mm of it at 200 MeV/c:
+      dE = 1.628 MeV, X0 = 1020 mm, x/X0 = 0.0098
+      transverse: cooling -0.920%, heating +0.235%, net -0.69%
+      longitudinal: sigma_E 11.680 -> 11.688 MeV (+0.06%)
+      RF: transit-time factor 0.652, gain 3.687 MeV, net +2.06 MeV per cell
     """
     field = cc.cooling_cell_field()
-    lih = MATERIALS["lithium_hydride_LiH"]
+    lih = MATERIALS["lithium_hydride_MICE"]
 
     # An absorber at each end, as one vmapped volume
     def place(zc):
@@ -96,7 +97,6 @@ def test_benchmark_4_cooling_cell_absorber(artifacts_dir):
         "benchmark": "4, Table 5 (nominal emittance), 5 mm LiH at each end",
         "material": lih.name,
         "density_g_cm3": f"{lih.density / (u.g / u.cm3):.5f}",
-        "note": "density is the PDG 0.82 g/cm3; benchmark Table 1 specifies 0.69",
         "absorber_half_thickness_mm": cc.ABSORBER_HALF / u.mm,
         "n_particles": N_BEAM,
         "transmission": f"{transmission:.6f}",
