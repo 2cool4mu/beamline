@@ -122,6 +122,8 @@ def make_beam(
         sigma_x  = sqrt(beta_perp * eps_perp * m / p)
         sigma_px = sqrt(eps_perp * m * p / beta_perp)
 
+    ``momentum`` is the mean longitudinal momentum pz, not the total momentum.
+
     With alpha = 0 and L_kin = 0 there are no correlations, so x, px, y, py are
     independent.
 
@@ -133,11 +135,14 @@ def make_beam(
         momentum=Cartesian3.make(z=momentum),
         q=1,
     )
-    m, E0 = ref.mass, ref.kin.t.ct
+    m = ref.mass
 
     kx, kpx, ky, kpy, kt, kE = jr.split(key, 6)
     sig_x = jnp.sqrt(beta_perp * eps_perp * m / momentum)
     sig_p = jnp.sqrt(eps_perp * m * momentum / beta_perp)
+    # Take ``momentum`` as the mean pz: raise the central energy by the mean
+    # transverse momentum squared, <px^2 + py^2> = 2 sig_p^2
+    E0 = jnp.sqrt(momentum**2 + 2 * sig_p**2 + m**2)
 
     x = sig_x * jr.normal(kx, (n,))
     y = sig_x * jr.normal(ky, (n,))
