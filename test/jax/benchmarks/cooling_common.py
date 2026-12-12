@@ -4,6 +4,8 @@ Reference:
 https://indico.cern.ch/event/1446644/attachments/2918391/5121897/Cooling_Code_Benchmarking-1.pdf
 """
 
+from typing import Literal
+
 import equinox as eqx
 import hepunits as u
 import jax
@@ -115,7 +117,15 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
 
 
 def make_beam(
-    key, n: int, *, momentum, beta_perp, eps_perp, sigma_t, sigma_E
+    key,
+    n: int,
+    *,
+    momentum,
+    beta_perp,
+    eps_perp,
+    sigma_t,
+    sigma_E,
+    exact: Literal["eps_l", "pz"] = "eps_l",
 ) -> MuonStateDz:
     """Cylindrically symmetric Gaussian beam with alpha = 0 and L_kin = 0.
 
@@ -123,6 +133,17 @@ def make_beam(
         sigma_px = sqrt(eps_perp * m * p / beta_perp)
 
     ``momentum`` is the mean longitudinal momentum pz, not the total momentum.
+    The transverse momentum has to come out of either E or pz, so ``exact``
+    picks which beam parameter is reproduced exactly:
+
+    - ``"eps_l"``: E is Gaussian with ``sigma_E``, uncorrelated with the
+      transverse coordinates, so sigma_E and eps_L match the table. The central
+      energy is raised by the mean <px^2 + py^2> = 2 sigma_px^2, which leaves
+      <pz> low only at second order (199.88 MeV/c for Table 5).
+    - ``"pz"``: pz is Gaussian about ``momentum`` with sigma_pz = sigma_E / beta,
+      so <pz> is exact. E then carries the transverse momentum, which correlates
+      it with transverse amplitude (+0.18 for Table 5) and raises sigma_E
+      slightly (11.74 MeV for Table 5).
 
     With alpha = 0 and L_kin = 0 there are no correlations, so x, px, y, py are
     independent.
@@ -140,17 +161,21 @@ def make_beam(
     kx, kpx, ky, kpy, kt, kE = jr.split(key, 6)
     sig_x = jnp.sqrt(beta_perp * eps_perp * m / momentum)
     sig_p = jnp.sqrt(eps_perp * m * momentum / beta_perp)
-    # Take ``momentum`` as the mean pz: raise the central energy by the mean
-    # transverse momentum squared, <px^2 + py^2> = 2 sig_p^2
-    E0 = jnp.sqrt(momentum**2 + 2 * sig_p**2 + m**2)
 
     x = sig_x * jr.normal(kx, (n,))
     y = sig_x * jr.normal(ky, (n,))
     px = sig_p * jr.normal(kpx, (n,))
     py = sig_p * jr.normal(kpy, (n,))
-    E = E0 + sigma_E * jr.normal(kE, (n,))
     ct = u.c_light * sigma_t * jr.normal(kt, (n,))
-    pz = jnp.sqrt(E**2 - m**2 - px**2 - py**2)
+    if exact == "eps_l":
+        E0 = jnp.sqrt(momentum**2 + 2 * sig_p**2 + m**2)
+        E = E0 + sigma_E * jr.normal(kE, (n,))
+        pz = jnp.sqrt(E**2 - m**2 - px**2 - py**2)
+    elif exact == "pz":
+        sig_pz = sigma_E / ref.beta()
+        pz = momentum + sig_pz * jr.normal(kE, (n,))
+    else:
+        raise ValueError(f"exact must be 'eps_l' or 'pz', not {exact!r}")
 
     # MuonState.make computes the energy via coords.dot(coords), which is only
     # valid for a single 3-vector, so build the ensemble one particle at a time.
