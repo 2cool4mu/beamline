@@ -1,22 +1,27 @@
 """Solenoid models"""
 
+import dataclasses
+from collections.abc import Sequence
 from functools import partial
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from quadax import quadgk
 
+from beamline.jax.axisymmetric import ReducedComponents, axisymmetric_field_strength
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Tangent
 from beamline.jax.elliptic import (
     elliprd_one_zero,
     elliprf_one_zero,
     elliprj,
 )
-from beamline.jax.emfield import EMTensorField
+from beamline.jax.emfield import EMTensorField, StackedField, sorted_stack, z_window
 from beamline.jax.magnet.axial_expansion import (
     AXIS_SERIES_RADIUS,
     B_rhoexpansion,
+    _rhoexpansion_g,
     axisymmetric_magnet_field_strength,
     axisymmetric_magnet_potential,
 )
@@ -215,6 +220,14 @@ class ThickSolenoid(EMTensorField):
     """Volume current density [e/ns/mm^2]"""
     L: SFloat
     """Length of the solenoid [mm]"""
+    order: int | None = eqx.field(static=True, default=None, kw_only=True)
+    """Field model for :meth:`field_strength`: None (default) integrates thin
+    shells with elliptic integrals, valid everywhere. An integer uses the rho
+    expansion of the closed-form on-axis field to that order instead, valid only
+    inside the bore. It converges fast well inside it: at the benchmark 4 coil
+    (Rin 250 mm), within rho < 82 mm order 6 is within 3e-8 T of the shells at
+    any z, about 6x cheaper; and far from the coil a low order suffices (order 1
+    is within 3e-4 T at 800 mm from the coil center, order 4 within 1e-10 T)."""
 
     def Bz_onaxis(self, z: SFloat) -> SFloat:
         """Magnetic field on-axis (rho=0), in closed form
@@ -284,6 +297,19 @@ class ThickSolenoid(EMTensorField):
     def field_strength(
         self, point: Cartesian4
     ) -> tuple[Tangent[Cartesian3], Tangent[Cartesian3]]:
+        if self.order is not None:
+            order = self.order
+
+            def fields(
+                rho2: SFloat, z: SFloat, ct: SFloat
+            ) -> tuple[ReducedComponents, ReducedComponents]:
+                g, Bz = _rhoexpansion_g(self.Bz_onaxis, rho2, z, order)
+                zero = jnp.zeros_like(rho2)
+                return ReducedComponents(zero, zero, zero), ReducedComponents(
+                    g, zero, Bz
+                )
+
+            return axisymmetric_field_strength(point, fields)
         return axisymmetric_magnet_field_strength(
             self.B_shells, self.Bz_onaxis, point, AXIS_SERIES_RADIUS * self.Rin
         )
@@ -304,3 +330,107 @@ class ThickSolenoid(EMTensorField):
         return axisymmetric_magnet_potential(
             self.A_shells, self.Bz_onaxis, point, AXIS_SERIES_RADIUS * self.Rin
         )
+
+
+def with_order[T](field: T, order: int | None) -> T:
+    """Set :attr:`ThickSolenoid.order` on every ThickSolenoid inside field"""
+    is_solenoid = lambda x: isinstance(x, ThickSolenoid)
+    return jax.tree.map(
+        lambda x: dataclasses.replace(x, order=order) if is_solenoid(x) else x,
+        field,
+        is_leaf=is_solenoid,
+    )
+
+
+class TieredSolenoids(EMTensorField):
+    """A long z-sorted stack of solenoids, cost independent of its length
+
+    Each tier ``(k, order)`` evaluates the k coils nearest in z at that rho
+    expansion order (see :attr:`ThickSolenoid.order`; None for elliptic shells).
+    Tiers go narrowest first; each wider tier covers the coils outside the
+    narrower ones, and coils beyond the widest tier are ignored. Each tier is a
+    contiguous window of the sorted stack (:func:`~beamline.jax.emfield.z_window`),
+    so a call costs O(log N + k_widest), not O(N).
+
+    Every coil is evaluated in its own frame, so the coils need not share an axis.
+    Ignoring the far coils is the only error that grows with the channel: at the
+    benchmark 4 lattice (22 T coils alternating every 400 mm), tiers
+    ``((8, 6), (32, 2), (256, 1))`` are within 8e-8 T of every coil at order 6 in
+    the aperture, and the error falls roughly as k_widest**-3.7. A lattice whose
+    far fields cancel less needs a wider last tier.
+    """
+
+    stack: StackedField
+    """Coils (e.g. TransformEMField of ThickSolenoid), sorted by zc"""
+    zc: jax.Array
+    """Ascending z of each coil center [mm]"""
+    tiers: tuple[tuple[int, int | None], ...] = eqx.field(
+        static=True, default=((8, 6), (32, 2), (256, 1))
+    )
+
+    @classmethod
+    def from_fields(
+        cls,
+        fields: Sequence[EMTensorField],
+        zc: Sequence[float],
+        tiers: tuple[tuple[int, int | None], ...] = ((8, 6), (32, 2), (256, 1)),
+    ) -> TieredSolenoids:
+        stack, zs = sorted_stack(fields, zc)
+        return cls(stack=stack, zc=zs, tiers=tiers)
+
+    def contains(self, point: Cartesian3) -> SBool:
+        return jnp.array(True)
+
+    def signed_time_to_boundary(self, ray: Tangent[Cartesian3]) -> SFloat:
+        return jnp.inf
+
+    def effective_tiers(self) -> tuple[tuple[int, int | None], ...]:
+        """The tiers clipped to the stack size; tiers that then cover the same coils
+        collapse into the narrowest one's order (a short stack needs fewer windows)"""
+        n = self.zc.shape[0]
+        out: list[tuple[int, int | None]] = []
+        for k_tier, order in self.tiers:
+            k = min(k_tier, n)
+            if not out or k > out[-1][0]:
+                out.append((k, order))
+            if k == n:
+                break
+        return tuple(out)
+
+    def _tiered[R](self, z: SFloat, evaluate) -> R:
+        """Sum evaluate(window) over the tiers: the widest window at its order,
+        plus, for each narrower window, its order minus the next wider order"""
+
+        def at(k: int, order: int | None):
+            return evaluate(with_order(z_window(self.stack, self.zc, z, k), order))
+
+        tiers = self.effective_tiers()
+        k_wide, order_wide = tiers[-1]
+        total = at(k_wide, order_wide)
+        for (k, order), (_, wider) in zip(tiers[-2::-1], tiers[:0:-1], strict=True):
+            total = jax.tree.map(
+                lambda t, hi, lo: t + hi - lo, total, at(k, order), at(k, wider)
+            )
+        return total
+
+    def field_strength(
+        self, point: Cartesian4
+    ) -> tuple[Tangent[Cartesian3], Tangent[Cartesian3]]:
+        E, B = self._tiered(
+            point.coords[2],
+            lambda s: tuple(f.t.coords for f in s.field_strength(point)),
+        )
+        p = point.to_cartesian3()
+        return Tangent(p=p, t=Cartesian3(coords=E)), Tangent(
+            p=p, t=Cartesian3(coords=B)
+        )
+
+    def __call__(self, vec: Tangent[Cartesian4]) -> Tangent[Cartesian4]:
+        out = self._tiered(vec.p.coords[2], lambda s: s(vec).t.coords)
+        return Tangent(p=vec.p, t=Cartesian4(coords=out))
+
+    def potential(self, point: Cartesian4) -> Tangent[Cartesian4]:
+        # ThickSolenoid.potential always integrates the shells (order only selects
+        # the field model), so the tier differences cancel: the widest window
+        k_wide = self.effective_tiers()[-1][0]
+        return z_window(self.stack, self.zc, point.coords[2], k_wide).potential(point)

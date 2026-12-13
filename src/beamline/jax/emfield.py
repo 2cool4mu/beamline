@@ -258,6 +258,78 @@ class StackedField(EMTensorField):
         return Tangent(p=point, t=Cartesian4(coords=jnp.sum(A.t.coords, axis=0)))
 
 
+def z_window(stack: StackedField, zc: jax.Array, z: SFloat, k: int) -> StackedField:
+    """The k members of a z-sorted stack nearest to z, as a smaller StackedField
+
+    ``zc`` holds one ascending z per member (e.g. its center). The k nearest are a
+    contiguous run found by binary search, so this costs O(log N + k) rather than
+    O(N). k is clipped to the stack size. The choice of run is piecewise constant
+    in z, so no gradient flows through ``zc``.
+    """
+    n = zc.shape[0]
+    k = min(k, n)
+    i0 = jnp.clip(jnp.searchsorted(zc, z) - k // 2, 0, n - k)
+    arrays, static = eqx.partition(stack.fields, eqx.is_array)
+    arrays = jax.tree.map(lambda a: jax.lax.dynamic_slice_in_dim(a, i0, k), arrays)
+    return StackedField(fields=eqx.combine(arrays, static))
+
+
+def sorted_stack(
+    fields: Sequence[EMTensorField], zc: Sequence[float]
+) -> tuple[StackedField, jax.Array]:
+    """Stack fields in ascending order of zc, for :func:`z_window`"""
+    order = sorted(range(len(fields)), key=lambda i: zc[i])
+    return (
+        StackedField.stack([fields[i] for i in order]),
+        jnp.array([zc[i] for i in order]),
+    )
+
+
+class WindowedField(EMTensorField):
+    """A z-sorted StackedField evaluated only for the k members nearest in z
+
+    For members with finite, non-overlapping extent along z (e.g. RF cavities)
+    k = 2 is exact: the window holds the member at or just below the point and
+    the next one above it, so it contains every member that can contain the
+    point and the nearest boundary on either side. Then the field, ``contains``
+    and ``signed_time_to_boundary`` all match the full stack, at O(log N) cost
+    instead of O(N) (under vmap, a ``lax.cond`` on ``contains`` evaluates every
+    member). Members overlapping in z need a larger k.
+    """
+
+    stack: StackedField
+    zc: jax.Array
+    """Ascending z of each member (e.g. its center) [mm]"""
+    k: int = eqx.field(static=True, default=2)
+
+    @classmethod
+    def from_fields(
+        cls, fields: Sequence[EMTensorField], zc: Sequence[float], k: int = 2
+    ) -> WindowedField:
+        stack, zs = sorted_stack(fields, zc)
+        return cls(stack=stack, zc=zs, k=k)
+
+    def window(self, z: SFloat) -> StackedField:
+        return z_window(self.stack, self.zc, z, self.k)
+
+    def contains(self, point: Cartesian3) -> SBool:
+        return self.window(point.coords[2]).contains(point)
+
+    def signed_time_to_boundary(self, ray: Tangent[Cartesian3]) -> SFloat:
+        return self.window(ray.p.coords[2]).signed_time_to_boundary(ray)
+
+    def field_strength(
+        self, point: Cartesian4
+    ) -> tuple[Tangent[Cartesian3], Tangent[Cartesian3]]:
+        return self.window(point.coords[2]).field_strength(point)
+
+    def __call__(self, vec: Tangent[Cartesian4]) -> Tangent[Cartesian4]:
+        return self.window(vec.p.coords[2])(vec)
+
+    def potential(self, point: Cartesian4) -> Tangent[Cartesian4]:
+        return self.window(point.coords[2]).potential(point)
+
+
 class TransformEMField(EMTensorField):
     """A container to transform EM tensor fields
 
