@@ -595,6 +595,7 @@ def stochastic_solve[T: ParticleState](
             y.status,
             y.lost_at,
             finished,
+            carry[7],
         )
 
     init_carry = (
@@ -609,9 +610,10 @@ def stochastic_solve[T: ParticleState](
         jnp.array(0),
         StepRecord.empty(record_steps) if record_steps > 0 else None,
     )
-    final_carry, (saved_p, saved_t, saved_w, saved_status, saved_lost, finished) = (
-        lax.scan(integrate_interval, init_carry, cts[1:])
-    )
+    (
+        final_carry,
+        (saved_p, saved_t, saved_w, saved_status, saved_lost, finished, steps_so_far),
+    ) = lax.scan(integrate_interval, init_carry, cts[1:])
 
     # Prepend the start state (at cts[0]) to the per-interval endpoints.
     save_p = jnp.concatenate([start.kin.p.coords[None], saved_p], axis=0)
@@ -635,6 +637,10 @@ def stochastic_solve[T: ParticleState](
     )
     stats = {
         "num_steps": final_carry[7],
+        # Solver steps taken in each sub-interval (len(cts) - 1). Under vmap the
+        # inner while loop runs until the slowest particle of the batch is done,
+        # so a batch's cost tracks the per-interval maximum of this over particles.
+        "num_steps_per_interval": jnp.diff(steps_so_far, prepend=0),
         "num_accepted_steps": final_carry[8],
         "num_rejected_steps": final_carry[7] - final_carry[8],
         "num_unfinished_intervals": jnp.sum(~finished),
