@@ -12,11 +12,17 @@ import jax.random as jr
 import numpy as np
 from matplotlib import pyplot as plt
 
+from beamline.jax.absorber.material import MATERIALS
 from beamline.jax.absorber.scattering import (
     highland_scattering_sampler,  # noqa: F401
     mixture_scattering_sampler,
 )
 from beamline.jax.absorber.straggling import landau_energy_loss_sampler
+from beamline.jax.absorber.volume import (
+    AbsorberCylinder,
+    StackedMaterialVolume,
+    TransformMaterialVolume,
+)
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Transform
 from beamline.jax.emfield import EMTensorField, StackedField, SumField, TransformEMField
 from beamline.jax.integrate.stochastic import (
@@ -158,6 +164,39 @@ def make_beam(
         )
 
     return one(x, y, ct, px, py, pz)
+
+
+def cell_absorbers(material_name: str = "lithium_hydride_LiH") -> StackedMaterialVolume:
+    """Benchmark 4 absorbers: half the Table 5 thickness at each end of the cell,
+    so the beam crosses one full absorber length per cell (one vmapped volume)"""
+    material = MATERIALS[material_name]
+
+    def place(zc):
+        return TransformMaterialVolume(
+            transform=Transform.make_translation(z=zc),
+            material=AbsorberCylinder(
+                material=material, radius=APERTURE, length=ABSORBER_HALF
+            ),
+        )
+
+    return StackedMaterialVolume(
+        volumes=eqx.filter_vmap(place)(
+            jnp.array([ABSORBER_HALF / 2, CELL_LENGTH - ABSORBER_HALF / 2])
+        )
+    )
+
+
+def nominal_beam(key, n: int) -> MuonStateDz:
+    """Table 5 nominal-emittance beam (benchmark 4)"""
+    return make_beam(
+        key,
+        n,
+        momentum=REF_MOMENTUM,
+        beta_perp=107.0 * u.mm,
+        eps_perp=2.5 * u.mm,
+        sigma_t=0.1117 * u.ns,
+        sigma_E=11.68 * u.MeV,
+    )
 
 
 def write_cell_artifacts(artifacts_dir, stem, zs, track, survived, metadata):
