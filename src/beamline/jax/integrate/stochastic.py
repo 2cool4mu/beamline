@@ -67,7 +67,7 @@ from beamline.jax.emfield import EMTensorField
 from beamline.jax.geometry import Volume
 from beamline.jax.integrate.propagate import frozen_status_interaction, update_status
 from beamline.jax.integrate.stepsize import BoundaryAwareStepSizeController
-from beamline.jax.kinematics import ParticleState
+from beamline.jax.kinematics import ParticleState, TrackingStatus
 from beamline.jax.types import SFloat
 
 
@@ -527,6 +527,18 @@ def stochastic_solve[T: ParticleState](
         # ranged out is frozen before the RHS is evaluated on it again (on
         # rejection y_new is y, which was already checked)
         was_alive = y_new.is_alive()
+        # Judge stopping where the kick was applied (the inside end of the
+        # step, as for its params), not at the step end: on the step leaving
+        # the material, the end is outside, and update_status would let a
+        # particle that the kick brought to rest drift on with p ~ 0.
+        kicked_at = eqx.tree_at(lambda s: s.kin.p, y_new, y_inside.kin.p)
+        stopped = kick_applied & y_new.is_alive() & material.is_stopped(kicked_at)
+        y_new = y_new.with_status(
+            jnp.where(stopped, TrackingStatus.STOPPED_IN_MATERIAL, y_new.status).astype(
+                y_new.status.dtype
+            ),
+            jnp.where(stopped, tprev_out, y_new.lost_at),
+        )
         y_new = update_status(y_new, tprev_out, aperture=aperture, material=material)
         # the cached (FSAL) derivative is stale once the particle is frozen
         made_jump = made_jump | (was_alive & ~y_new.is_alive())

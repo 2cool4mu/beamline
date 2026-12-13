@@ -127,6 +127,41 @@ def test_stochastic_solve_stopped_in_material():
     assert jnp.sqrt(jnp.sum(ys.kin.t.coords[-1, :3] ** 2)) < p_stop
 
 
+def test_stochastic_solve_stopped_on_exit_step():
+    """A kick that stops the particle on the step leaving the material counts
+
+    The exit step ends (just) outside the absorber, so checking containment at
+    the step end would miss it, and the particle would drift on with p ~ 0.
+    Here the straggling sampler deposits everything only on a sub-picometre step,
+    which (starting inside the absorber) is the boundary-crossing exit sliver.
+    """
+
+    def stop_on_sliver(params, key):
+        dE = jnp.where(params.thickness < 1e-9 * u.mm, 1e6 * u.MeV, 0.0)
+        return dE, jnp.zeros_like(dE)
+
+    absorber = AbsorberCylinder(
+        material=MATERIALS["lithium_hydride_LiH"],
+        radius=100.0 * u.mm,
+        length=100.0 * u.mm,
+    )
+    start = MuonStateDz.make(
+        position=Cartesian4.make(z=-10.0 * u.mm),
+        momentum=Cartesian3.make(z=200.0 * u.MeV),
+        q=1,
+    )
+    ys, _ = stochastic_solve(
+        _free_field(),
+        absorber,
+        start,
+        jnp.linspace(-10.0 * u.mm, 190.0 * u.mm, 5),
+        jr.key(0),
+        kick=StochasticKick(straggling=energy_loss_kick(stop_on_sliver)),
+    )
+    assert ys.status[-1] == TrackingStatus.STOPPED_IN_MATERIAL
+    assert ys.lost_at[-1] == pytest.approx(50.0 * u.mm, abs=1e-6 * u.mm)
+
+
 def test_diffrax_solve_reversed():
     """A muon turned around by a magnetic field can't be tracked in z"""
     # cyclotron radius p / (qB) = 100 MeV / (c * 1 T) ~ 333 mm
