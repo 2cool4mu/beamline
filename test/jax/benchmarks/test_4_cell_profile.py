@@ -1,6 +1,8 @@
 """Profile benchmark 4 (cooling cell with absorbers) by named scope.
 
-Writes the per-scope breakdown and the raw profiler trace to test_artifacts.
+Writes the per-scope breakdown and the raw profiler trace to test_artifacts, for
+the default field model ("tiered" coils and windowed RF) and for "elliptic"
+(every coil from elliptic-integral shells and every cavity) to compare.
 The batch defaults to 2000 particles on GPU and 100 on CPU; override it with
 BEAMLINE_PROFILE_N. The ``*.trace.json.gz`` under the trace directory opens
 in Perfetto (ui.perfetto.dev).
@@ -29,11 +31,12 @@ DEFAULT_N = {"gpu": 2000, "cpu": 100}
 
 
 @pytest.mark.extended
-def test_benchmark_4_cell_profile(artifacts_dir):
+@pytest.mark.parametrize("coil_model", ["tiered", "elliptic"])
+def test_benchmark_4_cell_profile(artifacts_dir, coil_model: str):
     platform = jax.devices()[0].platform
     n = int(os.environ.get("BEAMLINE_PROFILE_N", DEFAULT_N.get(platform, 100)))
 
-    field = cc.cooling_cell_field()
+    field = cc.cooling_cell_field(coil_model=coil_model)
     absorbers = cc.cell_absorbers()
     beam = cc.make_beam(jr.key(SEED), n)
     keys = jr.split(jr.key(SEED + 1), n)
@@ -52,7 +55,7 @@ def test_benchmark_4_cell_profile(artifacts_dir):
         )
         return ys, stats["num_steps_per_interval"]
 
-    stem = f"benchmark_4_{platform}_{n}"
+    stem = f"benchmark_4_{coil_model}_{platform}_{n}"
     trace_dir = artifacts_dir / f"{stem}_trace"
     shutil.rmtree(trace_dir, ignore_errors=True)
     prof = profiling.profile_scopes(run, beam, keys, trace_dir=trace_dir)
