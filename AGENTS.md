@@ -60,20 +60,25 @@ The data-flow loop is: a `Volume`/`EMTensorField` defines where fields/material 
 
 ## Figures in pull requests
 
-Plots for a PR description go on a detached branch under the **`claude-assets/`** prefix, never in the PR's own diff. Each such branch has no history in common with the code: its commits contain only image files. The description links them by commit SHA:
+Plots for a PR description go on the **`claude-assets`** branch, never in the PR's own diff. It is one append-only branch with no history in common with the code: a folder per PR, named by PR number (`34/figure.png`), holding only image files. Descriptions link each image by the commit SHA that added it:
 
 ```bash
-# from the repo, without touching the working tree
-blob=$(git hash-object -w path/to/figure.png)
-tree=$(printf '100644 blob %s\tfigure.png\n' "$blob" | git mktree)
-parent=$(git rev-parse -q --verify origin/claude-assets/<pr-branch>)  # empty for the first figure
-commit=$(git commit-tree "$tree" ${parent:+-p "$parent"} -m "PR figure: <what it shows>")
-git push origin "$commit:refs/heads/claude-assets/<pr-branch>"
+# Without touching the working tree or index. N is the PR number.
+N=34; git fetch origin claude-assets
+export GIT_INDEX_FILE=$(mktemp -u)   # a throwaway index
+git read-tree origin/claude-assets
+git update-index --add --cacheinfo 100644,$(git hash-object -w path/to/figure.png),$N/figure.png
+commit=$(git commit-tree $(git write-tree) -p origin/claude-assets -m "PR #$N figure: <what it shows>")
+rm -f "$GIT_INDEX_FILE"; unset GIT_INDEX_FILE
+git push origin "$commit:refs/heads/claude-assets"   # a fast-forward; never force-push
 # then, in the PR description:
-# ![alt text](https://raw.githubusercontent.com/<owner>/<repo>/<commit>/figure.png)
+# ![alt text](https://raw.githubusercontent.com/<owner>/<repo>/<commit>/$N/figure.png)
 ```
 
-- Name the branch `claude-assets/<pr-branch>`. To update a figure, push a new commit and change the SHA in the description; don't rewrite the old commit.
+Repeat the `update-index` line for several figures; it also replaces a file of the same name.
+
+- Open the PR first, so its number is known; then push the figure and edit the description.
+- Only append. To update a figure, commit a new file (or a new version of it) and change the SHA in the description. Never rewrite or force-push the branch: older descriptions link to its earlier commits, and the history keeps them reachable.
 - Link by commit SHA, never by branch name, so a link keeps showing the figure it was written for.
-- Everything under `claude-assets/` can be deleted at will, e.g. once the PR is merged or closed. Links by SHA have kept working after such deletions so far, but GitHub doesn't document that it keeps unreachable commits, so don't rely on these figures as a permanent record. Curated results belong in `test_artifacts/` via the tests.
+- A plain `git clone` fetches this branch too, so keep images small (a few hundred kB) and post only what a reviewer needs. Curated results belong in `test_artifacts/` via the tests.
 - Check that the raw URL returns HTTP 200 with `image/png` before posting.
