@@ -12,11 +12,17 @@ import jax.random as jr
 import numpy as np
 from matplotlib import pyplot as plt
 
+from beamline.jax.absorber.material import MATERIALS
 from beamline.jax.absorber.scattering import (
     highland_scattering_sampler,  # noqa: F401
     mixture_scattering_sampler,
 )
 from beamline.jax.absorber.straggling import landau_energy_loss_sampler
+from beamline.jax.absorber.volume import (
+    AbsorberCylinder,
+    StackedMaterialVolume,
+    TransformMaterialVolume,
+)
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Transform
 from beamline.jax.emfield import EMTensorField, StackedField, SumField, TransformEMField
 from beamline.jax.integrate.stochastic import (
@@ -53,6 +59,7 @@ RF_CENTERS = (211.4 * u.mm, 400.0 * u.mm, 588.6 * u.mm)  # 188.6 mm pitch about 
 APERTURE = 81.6 * u.mm  # beam pipe and iris radius are both this
 N_FRINGE = 3  # cells added up and downstream for correct fringe overlap
 ABSORBER_HALF = 5.0 * u.mm  # half the Table 5 thickness, one at each end
+BEAM_START_Z = -1.0 * u.mm  # just upstream of the first absorber's face at z = 0
 RF_PHASE_DEG = 20.0  # Table 4, relative to bunching mode
 REF_MOMENTUM = 200.0 * u.MeV
 
@@ -66,7 +73,11 @@ def reference_muon() -> MuonStateDz:
     )
 
 
-def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
+def cooling_cell_field(
+    phase_deg: SFloat = RF_PHASE_DEG,
+    jphi: SFloat = SOLENOID.jphi,
+    E0: SFloat = 30.0 * u.MV / u.m,
+) -> EMTensorField:
     """Coils plus the three-cell RF cavity for the demonstrator cell.
 
     Coils alternate polarity with an 800 mm period. N_FRINGE cells are added
@@ -83,8 +94,8 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
     phase_turns = phase_deg / 360.0
 
     # Coils: one list, stacked, because they are the expensive part to compile.
-    coil_pos = SOLENOID
-    coil_neg = eqx.tree_at(lambda s: s.jphi, SOLENOID, -SOLENOID.jphi)
+    coil_pos = eqx.tree_at(lambda s: s.jphi, SOLENOID, jphi)
+    coil_neg = eqx.tree_at(lambda s: s.jphi, SOLENOID, -jphi)
     coils = [
         TransformEMField(
             transform=Transform.make_translation(z=zc + n * CELL_LENGTH),
@@ -101,7 +112,7 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
             field=PillboxCavity(
                 length=183.6 * u.mm,
                 frequency=frequency,
-                E0=30.0 * u.MV / u.m,
+                E0=E0,
                 mode="TM",
                 m=0,
                 n=1,
@@ -114,8 +125,29 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
     return SumField([StackedField.stack(coils), cavities])
 
 
+def cooling_cell_absorbers(
+    half_thickness: SFloat = ABSORBER_HALF,
+) -> StackedMaterialVolume:
+    """Two LiH absorbers of length half_thickness, flush with each cell end
+
+    The material is Table 5's "LiH from Table 1": MICE 6Li-enriched, 0.69 g/cm3.
+    """
+    lih = MATERIALS["lithium_hydride_MICE"]
+
+    def place(zc: SFloat) -> TransformMaterialVolume:
+        return TransformMaterialVolume(
+            transform=Transform.make_translation(z=zc),
+            material=AbsorberCylinder(
+                material=lih, radius=APERTURE, length=half_thickness
+            ),
+        )
+
+    centers = jnp.stack([half_thickness / 2, CELL_LENGTH - half_thickness / 2])
+    return StackedMaterialVolume(volumes=eqx.filter_vmap(place)(centers))
+
+
 def make_beam(
-    key, n: int, *, momentum, beta_perp, eps_perp, sigma_t, sigma_E
+    key, n: int, *, momentum, beta_perp, eps_perp, sigma_t, sigma_E, z0=0.0
 ) -> MuonStateDz:
     """Cylindrically symmetric Gaussian beam with alpha = 0 and L_kin = 0.
 
@@ -152,7 +184,7 @@ def make_beam(
     @jax.vmap
     def one(x, y, ct, px, py, pz) -> MuonStateDz:
         return MuonStateDz.make(
-            position=Cartesian4.make(x=x, y=y, z=0.0 * u.mm, ct=ct),
+            position=Cartesian4.make(x=x, y=y, z=z0, ct=ct),
             momentum=Cartesian3.make(x=px, y=py, z=pz),
             q=1,
         )

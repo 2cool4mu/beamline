@@ -5,6 +5,7 @@ Table 5 of the cooling code benchmarking note.
 
 import cooling_common as cc
 import equinox as eqx
+import gradient_check_common as gradcheck
 import hepunits as u
 import jax
 import jax.numpy as jnp
@@ -138,22 +139,7 @@ def test_benchmark_4_usd(artifacts_dir):
     """Export the benchmark 4 cell, with 20 tracked muons, to a .usdz scene"""
     pytest.importorskip("pxr", reason="usd-core not installed")
     field = cc.cooling_cell_field()
-
-    def place(zc):
-        return TransformMaterialVolume(
-            transform=Transform.make_translation(z=zc),
-            material=AbsorberCylinder(
-                material=MATERIALS["lithium_hydride_LiH"],
-                radius=cc.APERTURE,
-                length=cc.ABSORBER_HALF,
-            ),
-        )
-
-    absorbers = StackedMaterialVolume(
-        volumes=eqx.filter_vmap(place)(
-            jnp.array([cc.ABSORBER_HALF / 2, cc.CELL_LENGTH - cc.ABSORBER_HALF / 2])
-        )
-    )
+    absorbers = cc.cooling_cell_absorbers()
     beam = cc.make_beam(
         jr.key(SEED),
         20,
@@ -162,8 +148,9 @@ def test_benchmark_4_usd(artifacts_dir):
         eps_perp=2.5 * u.mm,
         sigma_t=0.1117 * u.ns,
         sigma_E=11.68 * u.MeV,
+        z0=cc.BEAM_START_Z,
     )
-    zs = jnp.linspace(0.0 * u.mm, cc.CELL_LENGTH, N_Z)
+    zs = jnp.linspace(cc.BEAM_START_Z, cc.CELL_LENGTH, N_Z)
     aperture = BeamPipe(radius=cc.APERTURE)
 
     @jax.jit
@@ -186,3 +173,125 @@ def test_benchmark_4_usd(artifacts_dir):
     save_usdz(stage)
     for i in range(2):
         assert stage.GetPrimAtPath(f"/beamline/absorbers/absorber_cylinder_{i}")
+
+
+@pytest.mark.extended
+def test_benchmark_4_gradients(artifacts_dir):
+    """Autodiff vs measured slopes through the benchmark 4 cell
+
+    Mean energy loss, no scattering and tight solver tolerances make tracking
+    deterministic, so the slope of an observable through runs at shifted
+    parameter values (+/-0.1%) measures its derivative.
+    """
+    n_muons = 4
+    n_points = 5  # runs per parameter, symmetric about nominal
+    nominal = {
+        "jphi": cc.SOLENOID.jphi,
+        "phase_deg": cc.RF_PHASE_DEG,
+        "E0": 30.0 * u.MV / u.m,
+        "half_thickness": cc.ABSORBER_HALF,
+        "p_ref": cc.REF_MOMENTUM,
+    }
+    Q = gradcheck.Quantity
+    E_mean = Q("mean final energy", r"\langle E \rangle", "⟨E⟩", u.MeV, "MeV")
+    r2_mean = Q("mean final radius²", r"\langle r^2 \rangle", "⟨r²⟩", u.mm**2, "mm²")
+    checks = {  # parameter: (how to label it, the observable it drives)
+        "jphi": (
+            Q("coil current density", r"J_\phi", "J_φ", u.A / u.mm**2, "A/mm²"),
+            ("r2_mean", r2_mean),
+        ),
+        "phase_deg": (
+            Q("RF phase", r"\phi_\mathrm{RF}", "φ_RF", 1.0, "deg"),
+            ("E_mean", E_mean),
+        ),
+        "E0": (
+            Q("cavity peak field", "E_0", "E₀", u.MV / u.m, "MV/m"),
+            ("E_mean", E_mean),
+        ),
+        "half_thickness": (
+            Q("thickness of each absorber", r"t_\mathrm{abs}", "t_abs", u.mm, "mm"),
+            ("E_mean", E_mean),
+        ),
+        "p_ref": (
+            Q("beam reference momentum", r"p_\mathrm{ref}", "p_ref", u.MeV, "MeV/c"),
+            ("E_mean", E_mean),
+        ),
+    }
+    zs = jnp.linspace(cc.BEAM_START_Z, cc.CELL_LENGTH, N_Z)
+    keys = jr.split(jr.key(SEED + 1), n_muons)
+    aperture = BeamPipe(radius=cc.APERTURE)
+
+    def observables(p, forward_mode):
+        field = cc.cooling_cell_field(
+            phase_deg=p["phase_deg"], jphi=p["jphi"], E0=p["E0"]
+        )
+        absorbers = cc.cooling_cell_absorbers(p["half_thickness"])
+        beam = cc.make_beam(
+            jr.key(SEED),
+            n_muons,
+            momentum=p["p_ref"],
+            beta_perp=107.0 * u.mm,
+            eps_perp=2.5 * u.mm,
+            sigma_t=0.1117 * u.ns,
+            sigma_E=11.68 * u.MeV,
+            z0=cc.BEAM_START_Z,
+        )
+
+        @jax.vmap
+        def run(start: MuonStateDz, key) -> MuonStateDz:
+            ys, _ = stochastic_solve(
+                field,
+                absorbers,
+                start,
+                zs,
+                key,
+                kick=gradcheck.MEAN_KICK,
+                aperture=aperture,
+                forward_mode=forward_mode,
+                rtol=1e-11,
+                atol=1e-13,
+                max_substeps=2048,
+            )
+            return jax.tree.map(lambda a: a[-1], ys)
+
+        end = run(beam, keys)
+        return {
+            "E_mean": jnp.mean(end.kin.t.ct),
+            "r2_mean": jnp.mean(end.kin.p.x**2 + end.kin.p.y**2),
+            "n_alive": jnp.sum(end.is_alive()).astype(float),
+        }
+
+    sim = jax.jit(lambda p: observables(p, forward_mode=False))
+    assert float(sim(nominal)["n_alive"]) == n_muons, "a muon was lost at nominal"
+    jac_fwd = jax.jit(jax.jacfwd(lambda p: observables(p, forward_mode=True)))(nominal)
+    jac_rev = jax.jit(jax.jacrev(lambda p: observables(p, forward_mode=False)))(nominal)
+
+    scans = {}
+    for name, (parameter, (obs, observable)) in checks.items():
+        dx = np.linspace(-1e-3, 1e-3, n_points) * nominal[name]
+        ys = [float(sim({**nominal, name: nominal[name] + d})[obs]) for d in dx]
+        scans[name] = {
+            "parameter": parameter,
+            "observable": observable,
+            "dx": dx,
+            "ys": ys,
+            "forward": float(jac_fwd[obs][name]),
+            "reverse": float(jac_rev[obs][name]),
+        }
+    results = gradcheck.write_gradient_artifacts(
+        artifacts_dir,
+        "benchmark_4_gradients",
+        scans,
+        f"Benchmark 4 cell: {n_muons} muons from z = {cc.BEAM_START_Z / u.mm:g} mm,"
+        " mean energy loss, no scattering\n"
+        f"slopes measured from {n_points} runs per parameter over ±0.1%"
+        " of nominal, vs autodiff",
+    )
+
+    for name, r in results.items():
+        assert r["forward"] == pytest.approx(r["reverse"], rel=1e-6), name
+        tol = max(3 * r["err"], 1e-3 * abs(r["slope"]))
+        assert abs(r["forward"] - r["slope"]) <= tol, (
+            f"{name}: AD {r['forward']:.6e} vs measured {r['slope']:.6e}"
+            f" +/- {r['err']:.1e}"
+        )
