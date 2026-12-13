@@ -67,6 +67,16 @@ def test_benchmark_4_cooling_cell_no_absorber(artifacts_dir):
         artifacts_dir, "benchmark_4_cell_no_absorber", zs, track, survived, metadata
     )
 
+    # Table 4 sigma_x is 0.376 mm, so draw thin tracks to resolve the beam
+    cc.export_usd(
+        artifacts_dir,
+        "benchmark_4_cell_no_absorber",
+        {"field": field},
+        track,
+        select=survived,
+        width=0.1 * u.mm,
+    )
+
     # The moments are only meaningful at a common reference plane
     assert np.max(moments["plane_residual_max"]) < 0.1 * u.mm
     # Generator and diagnostics agree with Table 4.

@@ -106,6 +106,15 @@ def test_benchmark_4_cooling_cell_absorber(artifacts_dir):
         artifacts_dir, "benchmark_4_cell_absorber", zs, track, survived, metadata
     )
 
+    cc.export_usd(
+        artifacts_dir,
+        "benchmark_4_cell_absorber",
+        {"field": field, "absorbers": absorbers},
+        track,
+        select=survived,
+        width=0.5 * u.mm,
+    )
+
     base = cc.write_cell_artifacts(
         artifacts_dir,
         "benchmark_4_cell_absorber_no_kicks",
