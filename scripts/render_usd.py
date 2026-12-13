@@ -62,7 +62,9 @@ def parse_args() -> argparse.Namespace:
         "inputs", nargs="+", type=Path, help=".usd/.usdz scenes, or a saved .blend"
     )
     parser.add_argument("-o", "--output", type=Path, help="output image (one input)")
-    parser.add_argument("--samples", type=int, default=128)
+    parser.add_argument(
+        "--samples", type=int, help="default 128 for stills, 64 for movies"
+    )
     parser.add_argument("--resolution", default="1920x1080")
     parser.add_argument("--no-cutaway", dest="cutaway", action="store_false")
     parser.add_argument("--opacity", type=float, default=0.5, help="of the volumes")
@@ -417,7 +419,8 @@ def setup_render(args, out: Path) -> None:
     scene.view_settings.view_transform = "AgX"
     scene.view_settings.look = "AgX - Medium High Contrast"
     cycles = scene.cycles
-    cycles.samples = args.samples
+    # The denoiser hides the difference in motion, at half the render time
+    cycles.samples = args.samples or (64 if args.movie else 128)
     cycles.use_denoising = True
     enable_gpu(args)
 
@@ -434,8 +437,9 @@ def enable_gpu(args) -> None:
             continue
         prefs.get_devices()
         if any(d.type != "CPU" for d in prefs.devices):
+            # GPU only: sharing tiles with the CPU is slower on Apple Silicon
             for d in prefs.devices:
-                d.use = True
+                d.use = d.type != "CPU"
             bpy.context.scene.cycles.device = "GPU"
             return
 
