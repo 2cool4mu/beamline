@@ -637,9 +637,11 @@ def stochastic_solve[T: ParticleState](
     )
     stats = {
         "num_steps": final_carry[7],
-        # Solver steps taken in each sub-interval (len(cts) - 1). Under vmap the
-        # inner while loop runs until the slowest particle of the batch is done,
-        # so a batch's cost tracks the per-interval maximum of this over particles.
+        # Inner-loop iterations in each sub-interval (len(cts) - 1): every solver
+        # step, accepted or rejected, including those of lost (frozen) particles.
+        # This is a cost measure, not physics: under vmap the inner while loop
+        # runs until the slowest particle of the batch is done, so a batch's cost
+        # tracks the per-interval maximum of this over particles.
         "num_steps_per_interval": jnp.diff(steps_so_far, prepend=0),
         "num_accepted_steps": final_carry[8],
         "num_rejected_steps": final_carry[7] - final_carry[8],
