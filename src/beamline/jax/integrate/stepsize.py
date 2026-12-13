@@ -10,7 +10,7 @@ from jaxtyping import PyTree
 from beamline.jax.kinematics import ParticleState
 from beamline.jax.types import SBool, SFloat, SInt, eps_of
 
-type _BoundaryState[ControllerState] = tuple[SFloat, SFloat, ControllerState]
+type _BoundaryState[ControllerState] = tuple[SFloat, SFloat, ControllerState, SFloat]
 """A state wrapper for the boundary-aware step size controller
 
 The first element is the last signed distance function value, which can be used
@@ -20,6 +20,10 @@ The second element is the initial step size, which steers how to restart the
 inner controller after crossing a boundary.
 
 The third element is the state of the underlying controller.
+
+The fourth element is the inner controller's last proposed step size, before
+any shortening by the boundary limit or by the caller (e.g. to land on a save
+point), so that a shortened step does not shrink the next one.
 """
 
 
@@ -119,8 +123,9 @@ class BoundaryAwareStepSizeController[ControllerState, DT0: SFloat, Y: ParticleS
         sdf = self.sdf(y0)
         # sdf is negative when starting inside a volume
         max_next_step = self._softclip_sdf(jnp.abs(sdf))
+        dt_inner = jax.lax.stop_gradient(t1 - t0)
         t1 = jnp.minimum(t1, t0 + max_next_step)
-        return t1, (sdf, dt0, inner_state)
+        return t1, (sdf, dt0, inner_state, dt_inner)
 
     def adapt_step_size(
         self,
@@ -140,7 +145,7 @@ class BoundaryAwareStepSizeController[ControllerState, DT0: SFloat, Y: ParticleS
         _BoundaryState[ControllerState],
         Any,
     ]:
-        last_sdf, dt0, inner_state = controller_state
+        last_sdf, dt0, inner_state, dt_proposed = controller_state
         (
             keep_step,
             next_t0,
@@ -160,7 +165,18 @@ class BoundaryAwareStepSizeController[ControllerState, DT0: SFloat, Y: ParticleS
         )
         # Detach the controller's step length (an accuracy choice), but
         # keep the start's derivative, otherwise the gradient blows up.
-        old_next_t1 = next_t0 + jax.lax.stop_gradient(old_next_t1 - next_t0)
+        dt_next = jax.lax.stop_gradient(old_next_t1 - next_t0)
+        # A step may be shorter than the inner controller proposed: cut by the
+        # boundary limit below, or by the caller (to land on a save point, or to
+        # segment a material traversal). The inner controller would then grow
+        # the next step from that sliver, by at most its factormax per step,
+        # which takes many steps to recover. If the error allows the step
+        # taken, resume its earlier proposal instead (the boundary limit is
+        # still applied below).
+        dt_taken = jax.lax.stop_gradient(t1 - t0)
+        shortened = keep_step & (dt_taken < dt_proposed) & (dt_next >= dt_taken)
+        dt_next = jnp.where(shortened, jnp.maximum(dt_next, dt_proposed), dt_next)
+        old_next_t1 = next_t0 + dt_next
         # A rejected candidate says nothing about where we are: keep the sdf
         # of the current (accepted) state, and don't flag a boundary crossing.
         sdf = jnp.where(keep_step, self.sdf(y1_candidate), last_sdf)
@@ -201,5 +217,7 @@ class BoundaryAwareStepSizeController[ControllerState, DT0: SFloat, Y: ParticleS
                 crossing_eps=self._crossing_eps(next_t0),
                 next_t1=next_t1,
             )
-        state = (sdf, dt0, inner_state)
+        # After a crossing the step restarts from dt0, so that is the proposal
+        dt_inner = jnp.where(made_jump, dt0, dt_next)
+        state = (sdf, dt0, inner_state, jax.lax.stop_gradient(dt_inner))
         return keep_step, next_t0, next_t1, made_jump, state, result

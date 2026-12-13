@@ -335,3 +335,26 @@ def test_record_steps():
     g0 = jax.grad(final_energy)(200.0 * u.MeV, 0)
     g1 = jax.grad(final_energy)(200.0 * u.MeV, 64)
     assert float(g1) == pytest.approx(float(g0), rel=1e-12)
+
+
+def test_clamped_step_does_not_restart():
+    """A step cut short to land on a save point does not shrink the next one.
+
+    The extra save point 1e-4 mm past -100 forces a sliver step; without the
+    controller remembering its proposal, the PID would regrow from it by at most
+    factormax (2x) per step, taking ~14 steps to get back to millimetres.
+    """
+    grid = jnp.array([-200.0, -100.0, -100.0 + 1e-4, 0.0, 200.0]) * u.mm
+    _, stats = stochastic_solve(
+        _free_field(),
+        make_absorber(),
+        make_muon(),
+        grid,
+        jr.key(0),
+        record_steps=256,
+    )
+    rec = stats["steps"]
+    n = int(rec.count)
+    t0, t1 = np.asarray(rec.t_start[:n]), np.asarray(rec.t_end[:n])
+    (i,) = np.nonzero(np.isclose(t0, -100.0 * u.mm) & np.isclose(t1, grid[2]))
+    assert t1[i[0] + 1] - t0[i[0] + 1] > 1.0 * u.mm

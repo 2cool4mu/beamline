@@ -91,8 +91,14 @@ def test_stochastic_solve_aperture():
 def test_stochastic_solve_stopped_in_material():
     """A slow muon ranges out in a thick absorber and is frozen there"""
     material = MATERIALS["lithium_hydride_LiH"]
+    # Stopping is checked at the end of each in-material step, so the stop
+    # position is only resolved to char_length: keep it well below the
+    # tolerance asserted on lost_at below.
     absorber = AbsorberCylinder(
-        material=material, radius=100.0 * u.mm, length=200.0 * u.mm
+        material=material,
+        radius=100.0 * u.mm,
+        length=200.0 * u.mm,
+        char_length=1.0 * u.mm,
     )
     pz = 60.0 * u.MeV
     start = MuonStateDz.make(
