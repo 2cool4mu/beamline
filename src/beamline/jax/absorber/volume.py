@@ -208,14 +208,6 @@ class StackedMaterialVolume(MaterialVolume):
     def _member(self, index: SInt) -> MaterialVolume:
         return jax.tree.map(lambda x: x[index], self.volumes)
 
-    def __len__(self) -> int:
-        leaves = jax.tree.leaves(eqx.filter(self.volumes, eqx.is_array))
-        return leaves[0].shape[0]
-
-    def unstack(self) -> list[MaterialVolume]:
-        """Split into a list of the individual (unbatched) volumes"""
-        return [self._member(i) for i in range(len(self))]
-
     def _inside(self, point: Cartesian3):
         return eqx.filter_vmap(lambda v: v.contains(point))(self.volumes)
 

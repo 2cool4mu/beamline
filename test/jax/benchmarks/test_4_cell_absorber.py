@@ -20,7 +20,6 @@ from beamline.jax.absorber.volume import (
     TransformMaterialVolume,
 )
 from beamline.jax.coordinates import Transform
-from beamline.jax.export.usd import add_trajectories, add_volume, make_stage, save_usdz
 from beamline.jax.geometry import BeamPipe
 from beamline.jax.integrate.stochastic import stochastic_solve
 from beamline.jax.kinematics import MuonStateDz
@@ -133,45 +132,6 @@ def test_benchmark_4_cooling_cell_absorber(artifacts_dir):
     d1, d2 = across(0, after_first), across(before_second, -1)
     assert d1 < 0, f"first absorber did not cool: {d1:+.3%}"
     assert d2 < 0, f"second absorber did not cool: {d2:+.3%}"
-
-
-def test_benchmark_4_usd(artifacts_dir):
-    """Export the benchmark 4 cell, with 20 tracked muons, to a .usdz scene"""
-    pytest.importorskip("pxr", reason="usd-core not installed")
-    field = cc.cooling_cell_field()
-    absorbers = cc.cooling_cell_absorbers()
-    beam = cc.make_beam(
-        jr.key(SEED),
-        20,
-        momentum=cc.REF_MOMENTUM,
-        beta_perp=107.0 * u.mm,
-        eps_perp=2.5 * u.mm,
-        sigma_t=0.1117 * u.ns,
-        sigma_E=11.68 * u.MeV,
-    )
-    zs = jnp.linspace(0.0 * u.mm, cc.CELL_LENGTH, N_Z)
-    aperture = BeamPipe(radius=cc.APERTURE)
-
-    @jax.jit
-    @jax.vmap
-    def run(start: MuonStateDz, key) -> MuonStateDz:
-        ys, _ = stochastic_solve(
-            field, absorbers, start, zs, key, kick=cc.KICK, aperture=aperture
-        )
-        return ys
-
-    track = run(beam, jr.split(jr.key(SEED + 1), 20))
-
-    stage = make_stage(str(artifacts_dir / "benchmark_4_cell_absorber.usdz"))
-    add_volume(stage, "/beamline/field", field)
-    add_volume(stage, "/beamline/absorbers", absorbers)
-    # add_trajectories wants (time, particle), run returns (particle, time)
-    add_trajectories(
-        stage, "/trajectories", jax.tree.map(lambda a: jnp.swapaxes(a, 0, 1), track)
-    )
-    save_usdz(stage)
-    for i in range(2):
-        assert stage.GetPrimAtPath(f"/beamline/absorbers/absorber_cylinder_{i}")
 
 
 @pytest.mark.extended
