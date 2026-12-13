@@ -24,6 +24,7 @@ from beamline.jax.geometry import Volume
 from beamline.jax.integrate.stepsize import BoundaryAwareStepSizeController
 from beamline.jax.kinematics import ParticleState, TrackingStatus
 from beamline.jax.types import SFloat, SInt
+from beamline.jax.util import profiling
 
 
 def particle_interaction[T: ParticleState](
@@ -42,7 +43,9 @@ def particle_interaction[T: ParticleState](
     # unitless in this convention
     dposition_dct = state.kin * (1 / state.kin.t.ct)
     # Unit: [MeV/mm]
-    dmomentum_dct = (state.charge / state.kin.t.ct) * field(state.kin)
+    with jax.named_scope(profiling.FIELD):
+        force = field(state.kin)
+    dmomentum_dct = (state.charge / state.kin.t.ct) * force
     # dkin is really type Tangent(Tangent(Cartesian4)) but we don't yet have
     # an abstraction to make the tangent bundle itself a manifold
     dkin = Tangent(
