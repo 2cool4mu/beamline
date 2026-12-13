@@ -269,6 +269,13 @@ def reference_benchmark_3p2_solenoid():
     return jax.vmap(run, in_axes=(None, 0))(SOLENOID, xpos)
 
 
+# Tolerances for comparing each solver to the reference, allclose-style:
+# |a - b| <= atol + rtol * |b|
+COMPARE_RTOL = 1e-6
+COMPARE_ATOL_POS = 1.0 * u.micrometer
+COMPARE_ATOL_MOM = 1.0 * u.keV
+
+
 @pytest.mark.extended
 @pytest.mark.parametrize(
     ("nsolver", "nstepsize"),
@@ -353,10 +360,17 @@ def test_benchmark_3p2_solenoid_perf(
     def abs_diff(a, b):
         return jnp.max(abs(a - b))
 
-    def rel_diff(a, b):
-        num = abs(a - b)
-        den = b
-        return jnp.max(jnp.where(den != 0, num / den, 1.0))
+    def tol_ratio(atol):
+        """Largest |a - b| / (atol + rtol |b|), i.e. allclose passes iff <= 1.
+
+        The absolute term keeps coordinates that are exactly zero in the
+        reference (on-axis particles) well-defined.
+        """
+
+        def ratio(a, b):
+            return jnp.max(abs(a - b) / (atol + COMPARE_RTOL * abs(b)))
+
+        return ratio
 
     benchmark.extra_info = {
         "max_abs_diff_pos": reduce(
@@ -369,15 +383,18 @@ def test_benchmark_3p2_solenoid_perf(
             result.kin.t,
             reference_benchmark_3p2_solenoid.kin.t,
         ),
-        "max_rel_diff_pos": reduce(
-            rel_diff,
+        "max_tol_ratio_pos": reduce(
+            tol_ratio(COMPARE_ATOL_POS),
             result.kin.p,
             reference_benchmark_3p2_solenoid.kin.p,
         ),
-        "max_rel_diff_mom": reduce(
-            rel_diff,
+        "max_tol_ratio_mom": reduce(
+            tol_ratio(COMPARE_ATOL_MOM),
             result.kin.t,
             reference_benchmark_3p2_solenoid.kin.t,
         ),
+        "compare_rtol": COMPARE_RTOL,
+        "compare_atol_pos_mm": COMPARE_ATOL_POS / u.mm,
+        "compare_atol_mom_MeV": COMPARE_ATOL_MOM / u.MeV,
     }
     benchmark(runbench)
