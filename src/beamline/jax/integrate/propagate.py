@@ -61,6 +61,7 @@ def update_status[T: ParticleState](
     *,
     aperture: Volume | None = None,
     material: MaterialVolume | None = None,
+    kicked_at: T | None = None,
 ) -> T:
     """Post-step processing: stop tracking a particle that is lost at ``ct``
 
@@ -69,13 +70,25 @@ def update_status[T: ParticleState](
     (``STOPPED_IN_MATERIAL``), or has kinematics invalid for its independent
     variable (``REVERSED``). If so, ``status`` and ``lost_at`` are set.
     Particles that were already lost keep their original status.
+
+    Args:
+        state: The particle state at the end of the step.
+        ct: The independent variable value at the end of the step.
+        aperture: If given, the volume the particle must stay inside.
+        material: If given, the material the particle may stop in.
+        kicked_at: The state on which to judge stopping in ``material``, if
+            not ``state``. A stochastic solver applies the material
+            interaction at the inside end of a step; on the step leaving the
+            material that is not the step end, which is outside, so a particle
+            the interaction brought to rest would otherwise not be caught.
     """
     reason = jnp.where(
         state.kinematics_valid(), TrackingStatus.ALIVE, TrackingStatus.REVERSED
     )
     if material is not None:
+        stop_state = state if kicked_at is None else kicked_at
         reason = jnp.where(
-            material.is_stopped(state), TrackingStatus.STOPPED_IN_MATERIAL, reason
+            material.is_stopped(stop_state), TrackingStatus.STOPPED_IN_MATERIAL, reason
         )
     if aperture is not None:
         exited = ~aperture.contains(state.kin.p.to_cartesian3())
