@@ -272,3 +272,66 @@ def test_max_substeps_exhausted():
 
     with pytest.raises(Exception, match="max_substeps"):
         solve(1, throw=True)
+
+
+def test_record_steps():
+    """``record_steps`` logs each accepted step: contiguous, sized, and kicked."""
+    kick = StochasticKick(straggling=energy_loss_kick(landau_energy_loss_sampler))
+
+    def solve(record_steps, pz0=200.0 * u.MeV):
+        return stochastic_solve(
+            _free_field(),
+            make_absorber(char_length=10.0 * u.mm),
+            make_muon(pz0),
+            _save_grid(),
+            jr.key(3),
+            kick=kick,
+            record_steps=record_steps,
+        )
+
+    ys, stats = solve(128)
+    rec = stats["steps"]
+    n = int(rec.count)
+    assert n == int(stats["num_accepted_steps"])
+    assert n <= 128
+    t0, t1 = np.asarray(rec.t_start[:n]), np.asarray(rec.t_end[:n])
+    thick, kicked = np.asarray(rec.thickness[:n]), np.asarray(rec.kicked[:n])
+    kappa = np.asarray(rec.kappa[:n])
+    grid = np.asarray(_save_grid())
+
+    # The steps tile the integration range in order
+    assert t0[0] == pytest.approx(grid[0])
+    assert t1[-1] == pytest.approx(grid[-1])
+    np.testing.assert_allclose(t0[1:], t1[:-1])
+    assert np.all(t1 > t0)
+    # Unused slots stay zero
+    assert np.all(np.asarray(rec.t_end[n:]) == 0.0)
+
+    # An on-axis muon crosses the full absorber length, in segments of at most
+    # the characteristic length, kicked exactly on the in-material steps
+    in_mat = thick > 0.0
+    assert thick.sum() == pytest.approx(ABSORBER_LENGTH, rel=1e-6)
+    assert np.all(thick <= 10.0 * u.mm * (1 + 1e-9))
+    assert in_mat.sum() >= 10
+    np.testing.assert_array_equal(kicked, in_mat)
+    assert np.all(kappa[in_mat] > 0.0)
+    assert np.all(kappa[~in_mat] == 0.0)
+    np.testing.assert_allclose(
+        np.asarray(rec.mean_energy_loss[:n])[in_mat].sum(),
+        float(ys.kin.t.ct[0] - ys.kin.t.ct[-1]),
+        rtol=0.5,  # one Landau draw per segment vs the Bethe mean
+    )
+
+    # Overflow keeps the first steps and still counts them all
+    _, small = solve(3)
+    assert int(small["steps"].count) == n
+    np.testing.assert_allclose(np.asarray(small["steps"].t_start), t0[:3])
+
+    # Recording does not change the gradient
+    def final_energy(pz0, record_steps):
+        ys, _ = solve(record_steps, pz0)
+        return ys.kin.t.ct[-1]
+
+    g0 = jax.grad(final_energy)(200.0 * u.MeV, 0)
+    g1 = jax.grad(final_energy)(200.0 * u.MeV, 64)
+    assert float(g1) == pytest.approx(float(g0), rel=1e-12)

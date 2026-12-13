@@ -49,7 +49,7 @@ TODO: a lot of the body of stochastic_solve is diffrax boilerplate, try to facto
 import functools
 from collections.abc import Callable
 from functools import partial
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, Self, cast
 
 import equinox as eqx
 import equinox.internal as eqxi
@@ -236,6 +236,61 @@ def _combined_sdf(
     )
 
 
+class StepRecord(eqx.Module):
+    """Per-step diagnostics of ``stochastic_solve`` (see ``record_steps``)
+
+    Each field has shape ``(record_steps,)`` (plus any vmapped batch axes). Entry
+    ``i`` describes the ``i``-th accepted step of a live particle, in order;
+    entries at or beyond ``count`` are unused and zero. If ``count`` exceeds
+    ``record_steps`` the record overflowed and only the first steps were kept.
+    All values are detached from autodiff.
+    """
+
+    t_start: Array
+    """Independent variable at the start of the step (e.g. z for MuonStateDz)"""
+    t_end: Array
+    """Independent variable at the end of the step"""
+    thickness: Array
+    """Path length in material over the step [mm]; 0 outside material"""
+    kappa: Array
+    """Vavilov kappa = xi / Wmax of the step (0 outside material)"""
+    xi: Array
+    """Landau xi of the step [MeV] (0 outside material)"""
+    mean_energy_loss: Array
+    """Bethe mean energy loss over the step [MeV] (0 outside material)"""
+    kicked: Array
+    """Whether the stochastic kick was applied on this step"""
+    count: Array
+    """Total accepted steps of a live particle, including any not stored"""
+
+    @classmethod
+    def empty(cls, size: int) -> Self:
+        zeros = jnp.zeros(size)
+        return cls(
+            t_start=zeros,
+            t_end=zeros,
+            thickness=zeros,
+            kappa=zeros,
+            xi=zeros,
+            mean_energy_loss=zeros,
+            kicked=jnp.zeros(size, dtype=bool),
+            count=jnp.array(0),
+        )
+
+    def append(self, record: Array, **values: Array) -> Self:
+        """Store ``values`` at slot ``count`` if ``record``; drop past capacity"""
+        idx = jnp.where(record, self.count, self.t_start.shape[-1])
+        updated = {
+            name: getattr(self, name).at[idx].set(lax.stop_gradient(v), mode="drop")
+            for name, v in values.items()
+        }
+        return eqx.tree_at(
+            lambda r: [getattr(r, n) for n in updated] + [r.count],
+            self,
+            [*updated.values(), self.count + jnp.where(record, 1, 0)],
+        )
+
+
 def stochastic_solve[T: ParticleState](
     field: EMTensorField,
     material: MaterialVolume,
@@ -251,6 +306,7 @@ def stochastic_solve[T: ParticleState](
     max_substeps: int = 512,
     throw: bool = True,
     debug: bool = False,
+    record_steps: int = 0,
 ) -> tuple[T, dict[str, Any]]:
     """Propagate a muon through ``field`` and ``material`` with stochastic kicks
 
@@ -287,6 +343,11 @@ def stochastic_solve[T: ParticleState](
         debug: If True, emit per-substep diagnostics via ``jax.debug.print``
             (JIT-compatible). Useful for verifying that kicks are applied and
             tracing where geometry gradients enter the computation.
+        record_steps: If positive, record up to this many accepted steps of the
+            live particle (step bounds, material thickness, Vavilov kappa, ...)
+            and return them as ``stats["steps"]``, a ``StepRecord``. Useful for
+            checking step sizes in material and the straggling regime. Static:
+            changing it recompiles. 0 (default) records nothing.
 
     Returns:
         The saved states (batched along ``cts``) and a dict of solver stats.
@@ -337,6 +398,7 @@ def stochastic_solve[T: ParticleState](
             key,
             num_steps,
             num_accepted,
+            record,
         ) = carry
         y = cast(ParticleState, y)
 
@@ -417,6 +479,7 @@ def stochastic_solve[T: ParticleState](
             ),
         )
         kick_applied = keep_step & (thickness > 0.0) & y.is_alive()
+        in_mat_thickness = thickness
         thickness = jnp.where(thickness == 0.0, 1.0, thickness)
         # Evaluate the interaction parameters at whichever end of the step is
         # inside the material (outside it, composite volumes return a member's
@@ -437,6 +500,19 @@ def stochastic_solve[T: ParticleState](
         # already includes keep_step, so rejected steps revert here too). This
         # also reverts log_weight accumulation outside material.
         y_new = jax.tree.map(lambda a, b: jnp.where(kick_applied, a, b), y_new, y_kept)
+
+        if record is not None:
+            in_mat = in_mat_thickness > 0.0
+            record = record.append(
+                keep_step & y.is_alive(),
+                t_start=tprev,
+                t_end=tnext_eff,
+                thickness=in_mat_thickness,
+                kappa=jnp.where(in_mat, params.kappa, 0.0),
+                xi=jnp.where(in_mat, params.xi, 0.0),
+                mean_energy_loss=jnp.where(in_mat, params.mean_energy_loss, 0.0),
+                kicked=kick_applied,
+            )
 
         # A kick perturbs y, so the solver's cached (FSAL) derivative is stale:
         # signal a jump so it is recomputed next step.
@@ -486,6 +562,7 @@ def stochastic_solve[T: ParticleState](
             key,
             num_steps + 1,
             num_accepted + jnp.where(keep_step, 1, 0),
+            record,
         )
 
     def integrate_interval(carry, bound):
@@ -522,6 +599,7 @@ def stochastic_solve[T: ParticleState](
         key,
         jnp.array(0),
         jnp.array(0),
+        StepRecord.empty(record_steps) if record_steps > 0 else None,
     )
     final_carry, (saved_p, saved_t, saved_w, saved_status, saved_lost, finished) = (
         lax.scan(integrate_interval, init_carry, cts[1:])
@@ -553,4 +631,6 @@ def stochastic_solve[T: ParticleState](
         "num_rejected_steps": final_carry[7] - final_carry[8],
         "num_unfinished_intervals": jnp.sum(~finished),
     }
+    if record_steps > 0:
+        stats["steps"] = final_carry[9]
     return ys, stats
