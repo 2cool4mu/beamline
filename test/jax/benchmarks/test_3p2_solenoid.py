@@ -5,6 +5,7 @@ Table 2 of the cooling code benchmarking note.
 
 from collections.abc import Callable
 
+import cooling_common as cc
 import diffrax
 import hepunits as u
 import jax
@@ -91,6 +92,10 @@ def test_benchmark_3p2_solenoid(artifacts_dir):
                 f"{track.kin.t.ct[ip, iz] / u.MeV:.6f}\n"
                 for iz in range(len(zs))
             )
+
+    cc.export_usd(
+        artifacts_dir, "benchmark_3p2_solenoid", {"solenoid": SOLENOID}, track
+    )
 
     # Every second particle for a readable figure
     fig, (axx, axy) = plt.subplots(2, 1, figsize=(8, 8), sharex=True)

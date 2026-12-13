@@ -12,6 +12,7 @@ volumes to decide where and how to apply stochastic kicks.
 
 from __future__ import annotations
 
+import operator
 from abc import abstractmethod
 from collections.abc import Sequence
 
@@ -204,6 +205,18 @@ class StackedMaterialVolume(MaterialVolume):
     def stack(cls, volumes: Sequence[MaterialVolume]) -> StackedMaterialVolume:
         """Stack identically-structured volumes along a new leading axis"""
         return cls(volumes=jax.tree.map(lambda *xs: jnp.stack(xs), *volumes))
+
+    def __len__(self) -> int:
+        leaves = jax.tree.leaves(eqx.filter(self.volumes, eqx.is_array))
+        return leaves[0].shape[0]
+
+    def unstack(self) -> list[MaterialVolume]:
+        """Split into a list of the individual (unbatched) volumes"""
+        arrays, static = eqx.partition(self.volumes, eqx.is_array)
+        return [
+            eqx.combine(jax.tree.map(operator.itemgetter(i), arrays), static)
+            for i in range(len(self))
+        ]
 
     def _member(self, index: SInt) -> MaterialVolume:
         return jax.tree.map(lambda x: x[index], self.volumes)

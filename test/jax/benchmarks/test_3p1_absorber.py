@@ -39,6 +39,7 @@ N_PARTICLES = 100_000
 N_PROFILE = 20_000
 N_STEPS_PARTICLES = 100_000
 N_S = 21  # depth points through the absorber
+N_USD = 100  # tracks drawn in the USD scene
 STEP_COUNTS = [1, 10, 100]
 THETA_EDGES = np.linspace(-200e-3, 200e-3, 161)
 CHAR_LENGTH = 5.0 * u.mm  # in-material segment length (AbsorberCylinder default)
@@ -179,6 +180,18 @@ def test_benchmark_3p1_absorber(
             "stopped_fraction": f"{stopped_frac:.6f}",
         },
     )
+
+    # Interior save points split the absorber into sub-intervals, which is fine
+    # for drawing but would bias the histograms, hence a separate small run.
+    zs_track = jnp.linspace(-thickness, thickness, 41)
+    tracks = jax.jit(
+        jax.vmap(
+            lambda key: stochastic_solve(
+                field, absorber, start, zs_track, key, kick=cc.KICK
+            )[0]
+        )
+    )(jr.split(jr.key(SEED + 3), N_USD))
+    cc.export_usd(artifacts_dir, stem, {"absorber": absorber}, tracks, width=0.5 * u.mm)
 
     # Plot results
     T_mid = 0.5 * (T_edges[:-1] + T_edges[1:])

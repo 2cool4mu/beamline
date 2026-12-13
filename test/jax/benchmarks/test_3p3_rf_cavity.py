@@ -7,10 +7,12 @@ of 0.1/0.704 ns up to 1/0.704 ns), and the trajectory dump the PDF
 checklist asks for has been added.
 """
 
+import cooling_common as cc
 import equinox as eqx
 import hepunits as u
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from matplotlib import pyplot as plt
 
@@ -116,6 +118,15 @@ def test_benchmark_3p3_rf_cavity(artifacts_dir, benchmark):
     # at radial index ix and time index it is at ip = ix * nt + it.
     nx, nt = X.shape
     E0 = float(ref_muon.kin.t.ct)
+
+    # The t = 0 radial scan: the other start times overlap it in space
+    cc.export_usd(
+        artifacts_dir,
+        "benchmark_3p3_rf_cavity",
+        {"cavity": cavity},
+        tracks,
+        select=np.arange(nx * nt) % nt == 0,
+    )
 
     # energy vs z, one line per radial offset, at t = 0
     fig, ax = plt.subplots(figsize=(8, 5))

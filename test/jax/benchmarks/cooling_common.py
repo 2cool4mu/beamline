@@ -4,6 +4,9 @@ Reference:
 https://indico.cern.ch/event/1446644/attachments/2918391/5121897/Cooling_Code_Benchmarking-1.pdf
 """
 
+import importlib.util
+from types import SimpleNamespace
+
 import equinox as eqx
 import hepunits as u
 import jax
@@ -206,3 +209,54 @@ def write_cell_artifacts(artifacts_dir, stem, zs, track, survived, metadata):
     fig.savefig(artifacts_dir / f"{stem}_moments.png", dpi=140)
     plt.close(fig)
     return moments
+
+
+def export_usd(
+    artifacts_dir,
+    stem: str,
+    volumes: dict,
+    track,
+    *,
+    select=None,
+    n_tracks: int = 100,
+    max_points: int = 200,
+    width: float = 2.0 * u.mm,
+) -> None:
+    """Write ``<stem>.usdz``: the beamline volumes plus a sample of the tracks
+
+    ``track`` is a state with leaves shaped (n_particles, n_save, ...), as
+    returned by a vmapped solve. Tracks are restricted to ``select`` (a boolean
+    mask over particles, e.g. the survivors) and then thinned to at most
+    ``n_tracks`` evenly spaced particles and ``max_points`` points per track,
+    so the scene stays light enough to open and render.
+
+    Skipped when usd-core is not installed, since it is an optional extra.
+    """
+    if importlib.util.find_spec("pxr") is None:
+        return
+    from beamline.jax.export.usd import (
+        add_trajectories,
+        add_volume,
+        make_stage,
+        save_usdz,
+    )
+
+    positions = np.asarray(track.kin.p.coords)  # (n_particles, n_save, 4)
+    candidates = np.arange(positions.shape[0])
+    if select is not None:
+        candidates = candidates[np.asarray(select)]
+    if len(candidates) > n_tracks:
+        candidates = candidates[
+            np.linspace(0, len(candidates) - 1, n_tracks).astype(int)
+        ]
+    n_save = positions.shape[1]
+    steps = np.unique(np.linspace(0, n_save - 1, min(n_save, max_points)).astype(int))
+    # add_trajectories wants (n_save, n_particles, 4) under states.kin.p.coords
+    coords = positions[candidates][:, steps].swapaxes(0, 1)
+    thinned = SimpleNamespace(kin=SimpleNamespace(p=SimpleNamespace(coords=coords)))
+
+    stage = make_stage(str(artifacts_dir / f"{stem}.usdz"))
+    for name, vol in volumes.items():
+        add_volume(stage, f"/beamline/{name}", vol)
+    add_trajectories(stage, "/trajectories", thinned, width=width)
+    save_usdz(stage)

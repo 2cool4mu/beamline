@@ -870,8 +870,9 @@ def add_volume(
       fraction of ``R``, since the loop has no physical wire thickness)
     - Any other ``CylinderVolume`` (e.g. ``PillboxCavity``, ``AbsorberCylinder``)
       → ``Mesh`` cylinder (``radius``, ``length``, per the ABC)
-    - ``StackedField`` → recurse into its unstacked batch members, named
-      the same way as ``SumField`` components
+    - ``StackedField`` / ``StackedMaterialVolume`` → recurse into their
+      unstacked batch members, named the same way as ``SumField`` components
+    - ``SumMaterialVolume`` → same as ``SumField``
     - ``SumField`` → recurse into ``components``, naming each child prim
       ``<snake_case_type_name>_<index>`` (e.g. two summed ``PillboxCavity``
       instances become ``pillbox_cavity_0`` and ``pillbox_cavity_1``); the
@@ -908,7 +909,12 @@ def add_volume(
     """
     _require_pxr()
 
-    from beamline.jax.absorber.volume import AbsorberCylinder, TransformMaterialVolume
+    from beamline.jax.absorber.volume import (
+        AbsorberCylinder,
+        StackedMaterialVolume,
+        SumMaterialVolume,
+        TransformMaterialVolume,
+    )
     from beamline.jax.emfield import StackedField, SumField, TransformEMField
     from beamline.jax.geometry import CylinderVolume
     from beamline.jax.magnet.loop import WireLoop
@@ -924,8 +930,13 @@ def add_volume(
         AbsorberCylinder: _COLOR_ABSORBER,
     }
 
-    if isinstance(vol, SumField | StackedField):
-        comps = vol.components if isinstance(vol, SumField) else vol.unstack()
+    if isinstance(
+        vol, SumField | StackedField | SumMaterialVolume | StackedMaterialVolume
+    ):
+        if isinstance(vol, SumField | SumMaterialVolume):
+            comps = vol.components
+        else:
+            comps = vol.unstack()
         for i, comp in enumerate(comps):
             name = _snake_case(_innermost_type(comp).__name__)
             add_volume(stage, f"{prim_path}/{name}_{i}", comp, transform=transform)

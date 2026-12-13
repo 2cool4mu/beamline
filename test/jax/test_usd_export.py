@@ -26,7 +26,11 @@ pytest.importorskip("pxr", reason="usd-core not installed")
 from pxr import Usd, UsdGeom, UsdLux, UsdShade
 
 from beamline.jax.absorber.material import MATERIALS
-from beamline.jax.absorber.volume import AbsorberCylinder, TransformMaterialVolume
+from beamline.jax.absorber.volume import (
+    AbsorberCylinder,
+    StackedMaterialVolume,
+    TransformMaterialVolume,
+)
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Transform
 from beamline.jax.emfield import SimpleEMField, StackedField, TransformEMField
 from beamline.jax.export.usd import add_trajectories, add_volume, make_stage, save_usdz
@@ -574,6 +578,28 @@ def test_add_stacked_field(stage):
 
     for i, z in enumerate((0.0, 300.0, 600.0)):
         prim = stage.GetPrimAtPath(f"/beamline/stack/thin_shell_solenoid_{i}")
+        assert prim.IsValid()
+        pts = np.array(UsdGeom.Mesh(prim).GetPointsAttr().Get())
+        assert pts[:, 2].mean() == pytest.approx(z, abs=1e-3)
+
+
+def test_add_stacked_material_volume(stage):
+    def placed(z0: float) -> TransformMaterialVolume:
+        return TransformMaterialVolume(
+            transform=Transform.make_translation(z=z0),
+            material=AbsorberCylinder(
+                material=MATERIALS["lithium_hydride_LiH"],
+                radius=80.0 * u.mm,
+                length=10.0 * u.mm,
+            ),
+        )
+
+    stacked = StackedMaterialVolume.stack([placed(z) for z in (0.0, 800.0)])
+    assert len(stacked.unstack()) == 2
+    add_volume(stage, "/beamline/absorbers", stacked)
+
+    for i, z in enumerate((0.0, 800.0)):
+        prim = stage.GetPrimAtPath(f"/beamline/absorbers/absorber_cylinder_{i}")
         assert prim.IsValid()
         pts = np.array(UsdGeom.Mesh(prim).GetPointsAttr().Get())
         assert pts[:, 2].mean() == pytest.approx(z, abs=1e-3)
