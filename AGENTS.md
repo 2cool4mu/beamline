@@ -12,6 +12,7 @@ The project is pre-1.0 ("Planning" status). There is no library API or CLI yet �
 
 ```bash
 uv sync                       # set up venv + install deps (includes jax via dev group)
+uv sync --extra cuda          # same, plus NVIDIA GPU support for jax (Linux, CUDA 13 driver)
 uv run pytest                 # run all tests; populates ./test_artifacts (takes a few minutes)
 uv run pytest test/jax/test_emfield.py            # one file
 uv run pytest test/jax/test_emfield.py::test_name # one test
@@ -22,6 +23,7 @@ pre-commit run --all-files    # full lint/format/validation suite
 ```
 
 Notes:
+- Plain `jax` is the CPU-only build. GPU support is the opt-in `cuda` extra (`jax[cuda13]`), so CPU-only envs are unaffected. A plain `uv sync` *removes* the CUDA packages, so pass `--extra cuda` on every sync on a GPU machine (or set `UV_EXTRA=cuda`). Check with `uv run python -c "import jax; print(jax.devices())"`, which should list a `CudaDevice`.
 - `addopts` excludes `extended`-marked tests and auto-saves benchmarks (`pytest-benchmark` → `.benchmarks/`).
 - JAX tests are skipped entirely if `jax` is not importable (see `test/jax/conftest.py`), which also enables `jax_debug_nans` for all jax tests — expect failures on any NaN.
 - Units throughout are the **CLHEP system** (MeV, ns, mm, e) via `hepunits`; import as `import hepunits as u` and write literals like `250.0 * u.mm`. `src/beamline/units.py` uses `pint` only to *define* derived constants (muon mass/charge, μ₀), then converts to CLHEP floats.
