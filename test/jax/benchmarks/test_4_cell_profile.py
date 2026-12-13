@@ -7,9 +7,15 @@ The batch defaults to 2000 particles on GPU and 100 on CPU; override it with
 BEAMLINE_PROFILE_N. The ``*.trace.json.gz`` under the trace directory opens
 in Perfetto (ui.perfetto.dev).
 
-Profile without XLA's CUDA-graph flags (``--xla_gpu_enable_command_buffer``
-with ``WHILE``): a command buffer appears in the trace as a single event, so
-the kernels inside it cannot be attributed to scopes and the check below fails.
+On GPU, turn off XLA's command buffers (CUDA graphs), which are on by default:
+
+    XLA_FLAGS="$XLA_FLAGS --xla_gpu_enable_command_buffer=" pytest -m extended ...
+
+A command buffer appears in the trace as a single event, so the kernels inside it
+cannot be attributed to scopes; with the cheaper tiered field XLA wraps most of
+the field in one, leaving ~90% of busy time unscoped. The test skips on GPU
+without the flag. Command buffers make the run ~20% faster, so wall times here
+are a little pessimistic.
 """
 
 import json
@@ -34,6 +40,11 @@ DEFAULT_N = {"gpu": 2000, "cpu": 100}
 @pytest.mark.parametrize("coil_model", ["tiered", "elliptic"])
 def test_benchmark_4_cell_profile(artifacts_dir, coil_model: str):
     platform = jax.devices()[0].platform
+    flags = os.environ.get("XLA_FLAGS", "").split()
+    if platform == "gpu" and "--xla_gpu_enable_command_buffer=" not in flags:
+        pytest.skip(
+            "set XLA_FLAGS=--xla_gpu_enable_command_buffer= (see module docstring)"
+        )
     n = int(os.environ.get("BEAMLINE_PROFILE_N", DEFAULT_N.get(platform, 100)))
 
     field = cc.cooling_cell_field(coil_model=coil_model)
