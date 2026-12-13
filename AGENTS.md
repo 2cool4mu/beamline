@@ -57,3 +57,23 @@ The data-flow loop is: a `Volume`/`EMTensorField` defines where fields/material 
 - Abstract base classes use `eqx.AbstractVar` for fields and `@abstractmethod`; concrete subclasses declare the real `eqx.field(...)`.
 - `references/` holds the physics papers (PDFs) behind the implementations; `notebook/` holds exploratory Jupyter notebooks (lint rules relax `print`/`isort` there). Neither is part of the package.
 - Commit messages: you MUST use `Assisted-by:` and not `Co-authored-by:` in the signature of any commit messages
+
+## Figures in pull requests
+
+Plots for a PR description go on a detached branch under the **`claude-assets/`** prefix, never in the PR's own diff. Each such branch has no history in common with the code: its commits contain only image files. The description links them by commit SHA:
+
+```bash
+# from the repo, without touching the working tree
+blob=$(git hash-object -w path/to/figure.png)
+tree=$(printf '100644 blob %s\tfigure.png\n' "$blob" | git mktree)
+parent=$(git rev-parse -q --verify origin/claude-assets/<pr-branch>)  # empty for the first figure
+commit=$(git commit-tree "$tree" ${parent:+-p "$parent"} -m "PR figure: <what it shows>")
+git push origin "$commit:refs/heads/claude-assets/<pr-branch>"
+# then, in the PR description:
+# ![alt text](https://raw.githubusercontent.com/<owner>/<repo>/<commit>/figure.png)
+```
+
+- Name the branch `claude-assets/<pr-branch>`. To update a figure, push a new commit and change the SHA in the description; don't rewrite the old commit.
+- Link by commit SHA, never by branch name, so a link keeps showing the figure it was written for.
+- Everything under `claude-assets/` can be deleted at will, e.g. once the PR is merged or closed. Links by SHA have kept working after such deletions so far, but GitHub doesn't document that it keeps unreachable commits, so don't rely on these figures as a permanent record. Curated results belong in `test_artifacts/` via the tests.
+- Check that the raw URL returns HTTP 200 with `image/png` before posting.
