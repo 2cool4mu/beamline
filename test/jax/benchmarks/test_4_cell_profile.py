@@ -4,6 +4,10 @@ Writes the per-scope breakdown and the raw profiler trace to test_artifacts.
 The batch defaults to 2000 particles on GPU and 100 on CPU; override it with
 BEAMLINE_PROFILE_N. The ``*.trace.json.gz`` under the trace directory opens
 in Perfetto (ui.perfetto.dev).
+
+Profile without XLA's CUDA-graph flags (``--xla_gpu_enable_command_buffer``
+with ``WHILE``): a command buffer appears in the trace as a single event, so
+the kernels inside it cannot be attributed to scopes and the check below fails.
 """
 
 import json
