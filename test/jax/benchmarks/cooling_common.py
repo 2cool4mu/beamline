@@ -59,7 +59,6 @@ RF_CENTERS = (211.4 * u.mm, 400.0 * u.mm, 588.6 * u.mm)  # 188.6 mm pitch about 
 APERTURE = 81.6 * u.mm  # beam pipe and iris radius are both this
 N_FRINGE = 3  # cells added up and downstream for correct fringe overlap
 ABSORBER_HALF = 5.0 * u.mm  # half the Table 5 thickness, one at each end
-BEAM_START_Z = -1.0 * u.mm  # just upstream of the first absorber's face at z = 0
 RF_PHASE_DEG = 20.0  # Table 4, relative to bunching mode
 REF_MOMENTUM = 200.0 * u.MeV
 
@@ -128,26 +127,30 @@ def cooling_cell_field(
 def cooling_cell_absorbers(
     half_thickness: SFloat = ABSORBER_HALF,
 ) -> StackedMaterialVolume:
-    """Two LiH absorbers of length half_thickness, flush with each cell end
+    """LiH absorbers at both cell ends: the beam crosses 2 * half_thickness
 
-    The material is Table 5's "LiH from Table 1": MICE 6Li-enriched, 0.69 g/cm3.
+    The cell is cut through the middle of the full absorber that sits at each
+    cell boundary, so a beam starting at z = 0 starts at that absorber's
+    mid-plane. The first absorber is modelled whole, centred on z = 0, so the
+    start is inside the material rather than on a face; the beam only crosses
+    its downstream half. The last is the upstream half of the next one, flush
+    with the cell end. The material is PDG LiH, as in the benchmark 4 test.
     """
-    lih = MATERIALS["lithium_hydride_MICE"]
+    lih = MATERIALS["lithium_hydride_LiH"]
 
-    def place(zc: SFloat) -> TransformMaterialVolume:
+    def place(zc: SFloat, length: SFloat) -> TransformMaterialVolume:
         return TransformMaterialVolume(
             transform=Transform.make_translation(z=zc),
-            material=AbsorberCylinder(
-                material=lih, radius=APERTURE, length=half_thickness
-            ),
+            material=AbsorberCylinder(material=lih, radius=APERTURE, length=length),
         )
 
-    centers = jnp.stack([half_thickness / 2, CELL_LENGTH - half_thickness / 2])
-    return StackedMaterialVolume(volumes=eqx.filter_vmap(place)(centers))
+    centers = jnp.stack([0.0 * u.mm, CELL_LENGTH - half_thickness / 2])
+    lengths = jnp.stack([2 * half_thickness, half_thickness])
+    return StackedMaterialVolume(volumes=eqx.filter_vmap(place)(centers, lengths))
 
 
 def make_beam(
-    key, n: int, *, momentum, beta_perp, eps_perp, sigma_t, sigma_E, z0=0.0
+    key, n: int, *, momentum, beta_perp, eps_perp, sigma_t, sigma_E
 ) -> MuonStateDz:
     """Cylindrically symmetric Gaussian beam with alpha = 0 and L_kin = 0.
 
@@ -184,7 +187,7 @@ def make_beam(
     @jax.vmap
     def one(x, y, ct, px, py, pz) -> MuonStateDz:
         return MuonStateDz.make(
-            position=Cartesian4.make(x=x, y=y, z=z0, ct=ct),
+            position=Cartesian4.make(x=x, y=y, z=0.0 * u.mm, ct=ct),
             momentum=Cartesian3.make(x=px, y=py, z=pz),
             q=1,
         )

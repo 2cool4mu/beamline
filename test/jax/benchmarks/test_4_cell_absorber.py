@@ -148,9 +148,8 @@ def test_benchmark_4_usd(artifacts_dir):
         eps_perp=2.5 * u.mm,
         sigma_t=0.1117 * u.ns,
         sigma_E=11.68 * u.MeV,
-        z0=cc.BEAM_START_Z,
     )
-    zs = jnp.linspace(cc.BEAM_START_Z, cc.CELL_LENGTH, N_Z)
+    zs = jnp.linspace(0.0 * u.mm, cc.CELL_LENGTH, N_Z)
     aperture = BeamPipe(radius=cc.APERTURE)
 
     @jax.jit
@@ -217,7 +216,8 @@ def test_benchmark_4_gradients(artifacts_dir):
             ("E_mean", E_mean),
         ),
     }
-    zs = jnp.linspace(cc.BEAM_START_Z, cc.CELL_LENGTH, N_Z)
+    # only the end state: save points on the 4 mm grid make <E> jump with thickness
+    zs = jnp.array([0.0 * u.mm, cc.CELL_LENGTH])
     keys = jr.split(jr.key(SEED + 1), n_muons)
     aperture = BeamPipe(radius=cc.APERTURE)
 
@@ -234,7 +234,6 @@ def test_benchmark_4_gradients(artifacts_dir):
             eps_perp=2.5 * u.mm,
             sigma_t=0.1117 * u.ns,
             sigma_E=11.68 * u.MeV,
-            z0=cc.BEAM_START_Z,
         )
 
         @jax.vmap
@@ -282,7 +281,7 @@ def test_benchmark_4_gradients(artifacts_dir):
         artifacts_dir,
         "benchmark_4_gradients",
         scans,
-        f"Benchmark 4 cell: {n_muons} muons from z = {cc.BEAM_START_Z / u.mm:g} mm,"
+        f"Benchmark 4 cell: {n_muons} muons from z = 0 (absorber mid-plane),"
         " mean energy loss, no scattering\n"
         f"slopes measured from {n_points} runs per parameter over ±0.1%"
         " of nominal, vs autodiff",
