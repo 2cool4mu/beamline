@@ -97,7 +97,7 @@ def cooling_cell_field(
     expansion order 6, the rest at order 2 here) and the cavities through a
     :class:`~beamline.jax.emfield.WindowedField`, so the cost does not grow with
     the number of cells. It tracks within about 0.001 um of "elliptic" (every coil
-    from elliptic-integral shells, every cavity), 4x faster on GPU and 2.6x on CPU.
+    from elliptic-integral shells, every cavity), about 8x faster on GPU and 7x on CPU.
 
     Each cavity's phase is derived from the reference particle's arrival time
     at that cavity's own center. This reproduces the required 180 deg adjacent
