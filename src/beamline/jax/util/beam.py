@@ -30,9 +30,9 @@ class BeamMoments(TypedDict):
     """Mean arrival time [mm]"""
     r_rms: SFloat
     """RMS radius about the z axis [mm]"""
-    energy_rms: SFloat
+    energy_std: SFloat
     """Standard deviation of the energy [MeV]"""
-    ct_rms: SFloat
+    ct_std: SFloat
     """Standard deviation of the arrival time [mm]"""
     plane_normal: Vec3
     """Unit normal of the plane best fitting the positions, oriented downstream
@@ -101,8 +101,8 @@ def beam_moments(states: ParticleState, mask: Array | None = None) -> BeamMoment
         "energy_mean": jnp.average(energy, weights=weights),
         "ct_mean": jnp.average(ct, weights=weights),
         "r_rms": jnp.sqrt(jnp.average(x**2 + y**2, weights=weights)),
-        "energy_rms": jnp.sqrt(cov_l[1, 1]),
-        "ct_rms": jnp.sqrt(cov_l[0, 0]),
+        "energy_std": jnp.sqrt(cov_l[1, 1]),
+        "ct_std": jnp.sqrt(cov_l[0, 0]),
         "plane_normal": normal,
         "plane_residual_mean": jnp.average(residual, weights=weights),
         "plane_residual_max": jnp.max(residual),

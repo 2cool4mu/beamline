@@ -220,7 +220,7 @@ def write_cell_artifacts(artifacts_dir, stem, zs, track, survived, metadata):
         r"$\epsilon_\perp$ [mm]": moments["eps_t"],
         r"$\epsilon_L$ [eV ms]": moments["eps_long_eV_ms"],
         r"$\langle p_z \rangle$ [MeV/c]": moments["pz_mean"],
-        r"$\sigma_E$ [MeV]": moments["energy_rms"],
+        r"$\sigma_E$ [MeV]": moments["energy_std"],
         "survivors": moments["survivors"],
     }
     zmm = np.asarray(zs) / u.mm

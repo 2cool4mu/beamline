@@ -22,10 +22,49 @@ from beamline.jax.coordinates import Transform
 from beamline.jax.geometry import BeamPipe
 from beamline.jax.integrate.stochastic import stochastic_solve
 from beamline.jax.kinematics import MuonStateDz
+from beamline.jax.util.beam import beam_moments
 
 N_BEAM = 2000
 N_Z = 201
 SEED = 20240703
+# Table 5 parameters for the nominal-emittance beam
+BETA_PERP = 107.0 * u.mm
+EPS_PERP = 2.5 * u.mm
+SIGMA_T = 0.1117 * u.ns
+SIGMA_E = 11.68 * u.MeV
+
+
+def test_moments_closure():
+    """Test closure of initial beam moments.
+
+    Round-trip test of cc.make_beam and beam_moments
+    """
+    beam = cc.make_beam(
+        jr.key(SEED),
+        N_BEAM,
+        momentum=cc.REF_MOMENTUM,
+        beta_perp=BETA_PERP,
+        eps_perp=EPS_PERP,
+        sigma_t=SIGMA_T,
+        sigma_E=SIGMA_E,
+    )
+    init_moments = beam_moments(beam)
+    rtol = 4 / jnp.sqrt(N_BEAM)
+    assert init_moments["beta_t"] == pytest.approx(BETA_PERP, rel=rtol)
+    assert init_moments["eps_t"] == pytest.approx(EPS_PERP, rel=rtol)
+    assert init_moments["ct_mean"] == pytest.approx(
+        0.0 * u.mm, abs=rtol * SIGMA_T * u.c_light
+    )
+    assert init_moments["ct_std"] == pytest.approx(SIGMA_T * u.c_light, rel=rtol)
+    e_mean_expected = jnp.sqrt(
+        cc.REF_MOMENTUM**2
+        + beam.mass**2
+        + 2 * (EPS_PERP * beam.mass * cc.REF_MOMENTUM / (BETA_PERP))
+    )
+    assert init_moments["energy_mean"] == pytest.approx(
+        e_mean_expected, abs=rtol * SIGMA_E
+    )
+    assert init_moments["energy_std"] == pytest.approx(SIGMA_E, rel=rtol)
 
 
 @pytest.mark.extended
@@ -62,10 +101,10 @@ def test_benchmark_4_cooling_cell_absorber(artifacts_dir):
         jr.key(SEED),
         N_BEAM,
         momentum=cc.REF_MOMENTUM,
-        beta_perp=107.0 * u.mm,
-        eps_perp=2.5 * u.mm,
-        sigma_t=0.1117 * u.ns,
-        sigma_E=11.68 * u.MeV,
+        beta_perp=BETA_PERP,
+        eps_perp=EPS_PERP,
+        sigma_t=SIGMA_T,
+        sigma_E=SIGMA_E,
     )
     zs = jnp.linspace(0.0 * u.mm, cc.CELL_LENGTH, N_Z)
     keys = jr.split(jr.key(SEED + 1), N_BEAM)
