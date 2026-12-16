@@ -428,3 +428,50 @@ def test_elliprj_second_deriv(case: str):
         dn = [a - h if k == argnum else a for k, a in enumerate(args)]
         fd = (vgrad(*up) - vgrad(*dn)) / (2 * h[:, None])
         assert hess[:, :, col] == pytest.approx(np.asarray(fd), rel=1e-6, abs=1e-9)
+
+
+def test_cel():
+    """Bulirsch's cel against K, E and Pi from scipy (Carlson forms)"""
+    rng = np.random.default_rng(42)
+    kc = np.concatenate([np.geomspace(1e-6, 1.0, NSAMP), [1.0]])
+    p = rng.uniform(0.01, 1.0, kc.size)
+    one = np.ones_like(kc)
+    # Carlson forms in kc^2 = 1 - m directly, so the reference keeps precision
+    K = scipy.special.elliprf(0, kc**2, 1)
+    E = K - (1 - kc**2) / 3 * scipy.special.elliprd(0, kc**2, 1)
+    assert jell.cel(kc, one, one, one) == pytest.approx(K, rel=1e-14)
+    assert jell.cel(kc, one, one, kc**2) == pytest.approx(E, rel=1e-14)
+    # cel(kc, p, 1, 1) = Pi(n = 1 - p | m)
+    n = 1 - p
+    Pi = K + n / 3 * scipy.special.elliprj(0, kc**2, 1, p)
+    assert jell.cel(kc, p, one, one) == pytest.approx(Pi, rel=1e-13)
+
+
+def test_ellipbd():
+    """Fukushima's associate integrals B(m), D(m) across every piece"""
+    mc = np.concatenate(
+        [np.linspace(0.0, 1.0, 2001), np.geomspace(1e-300, 0.1, 200), [1.0]]
+    )
+    m = 1 - mc
+    B, D = jell.ellipbd(mc)
+    K = scipy.special.ellipkm1(mc)
+    E = scipy.special.ellipe(m)
+    ok = mc > 0
+    assert (B + D)[ok] == pytest.approx(K[ok], rel=2e-15)
+    assert (B + mc * D) == pytest.approx(E, rel=2e-15)
+    # D(m) = R_D(0, 1 - m, 1) / 3 holds without cancellation at small m
+    small = m < 0.5
+    assert D[small] == pytest.approx(
+        scipy.special.elliprd(0, mc[small], 1) / 3, rel=2e-15
+    )
+
+
+def test_ellipj_neg():
+    """Fukushima's J(n|m) for n <= 0 against Carlson's R_J"""
+    rng = np.random.default_rng(7)
+    m = np.concatenate([rng.uniform(1e-4, 1 - 1e-9, NSAMP), [0.5, 0.5]])
+    y = -np.concatenate([np.geomspace(1e-6, 1e12, NSAMP), [0.0, 1.0]])
+    B, D = jell.ellipbd(1 - m)
+    J = jell.ellipj_neg(y, m, B, D)
+    expected = scipy.special.elliprj(0, 1 - m, 1, 1 - m * y) / 3
+    assert J == pytest.approx(expected, rel=1e-14)

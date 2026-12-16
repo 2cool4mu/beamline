@@ -13,6 +13,9 @@ from quadax import quadgk
 from beamline.jax.axisymmetric import ReducedComponents, axisymmetric_field_strength
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Tangent
 from beamline.jax.elliptic import (
+    cel,
+    ellipbd,
+    ellipj_neg,
     elliprd_one_zero,
     elliprf_one_zero,
     elliprj,
@@ -182,6 +185,74 @@ class ThinShellSolenoid(EMTensorField):
         Bz = prefactor / rhopR * (betap * P2p - betam * P2m)
         return Brho, Bz
 
+    def B_cel(self, rho: SFloat, z: SFloat, n_iter: int = 7) -> tuple[SFloat, SFloat]:
+        """Return the rho and z component of the magnetic field, from Bulirsch's cel
+
+        Derby and Olbert's form: one cel per component and end, each a fixed
+        ``n_iter`` steps of Bartky's AGM-like iteration (see :func:`cel`). Agrees
+        with :meth:`B_elliptic` to ~1e-14 relative; 3 steps suffice for points
+        farther than ~R/3 from the shell.
+
+        References:
+            Derby and Olbert, Am. J. Phys. 78, 229 (2010), https://arxiv.org/abs/0909.3880
+        """
+        rho = self._guard_shell(rho)
+        rpR = rho + self.R
+        gamma = (self.R - rho) / rpR
+        one = jnp.ones_like(gamma)
+
+        def end(zeta: SFloat) -> tuple[SFloat, SFloat]:
+            d = _hypot(zeta, rpR)
+            kc = _hypot(zeta, self.R - rho) / d
+            Cr = cel(kc, one, one, -one, n_iter)
+            Cz = cel(kc, gamma**2, one, gamma, n_iter)
+            return self.R / d * Cr, zeta / d * Cz
+
+        rp, zp = end(z + self.L / 2)
+        rm, zm = end(z - self.L / 2)
+        prefactor = MU0 * self.jphi / jnp.pi
+        return prefactor * (rp - rm), prefactor * self.R / rpR * (zp - zm)
+
+    def B_fukushima(
+        self, rho: SFloat, z: SFloat, n_half: int = 6, n_terms: int = 12
+    ) -> tuple[SFloat, SFloat]:
+        """Return the rho and z component of the magnetic field, Fukushima's methods
+
+        The same formula as :meth:`B_elliptic`, with K = B + D and R_D, R_J taken
+        from Fukushima's associate integrals: B(m), D(m) by piecewise polynomials
+        (:func:`ellipbd`) and J(n|m) by half and double argument transformations
+        (:func:`ellipj_neg`). Here m < n = 1 - gamma^2 < 1, where the halving
+        variable n/m > 1, so J is first moved to n' = m y' <= 0 with Carlson's
+        R_J(0, y, 1, p) p + R_J(0, y, 1, y/p) y/p = 3 R_F(0, y, 1); then
+        y' = -zeta^2 / (R - rho)^2 exactly. The swap divides by gamma, so
+        precision falls near the shell as 1/|gamma|.
+        """
+        rho = self._guard_shell(rho)
+        rpR = rho + self.R
+        rmR = self.R - rho
+        gamma = rmR / rpR
+
+        def aux(zeta: SFloat) -> tuple[SFloat, SFloat, SFloat]:
+            d2 = zeta**2 + rpR**2
+            mc = (zeta**2 + rmR**2) / d2  # k^2
+            m = 4 * self.R * rho / d2
+            B, D = ellipbd(mc)
+            K = B + D
+            Jp = ellipj_neg(-(zeta**2) / rmR**2, m, B, D, n_half, n_terms)
+            q = mc / gamma**2
+            P1 = B - D
+            # B_elliptic's gamma is -gamma here: P2 = K - g (1 + g) J(n), g = -gamma
+            P2 = K + (1 - gamma) * (K - q * Jp) / gamma
+            return jnp.sqrt(d2), P1, P2
+
+        xip, xim = z + self.L / 2, z - self.L / 2
+        dp, P1p, P2p = aux(xip)
+        dm, P1m, P2m = aux(xim)
+        prefactor = MU0 * self.jphi * self.R / jnp.pi
+        Brho = prefactor * (P1p / dp - P1m / dm)
+        Bz = prefactor / rpR * (xip / dp * P2p - xim / dm * P2m)
+        return Brho, Bz
+
     def B_quadloop(self, rho: SFloat, z: SFloat) -> tuple[SFloat, SFloat]:
         """Compute the magnetic field using numerical quadrature on a wire loop model"""
         quadfun_rho = partial(_quadarg_rho, self.R, rho)
@@ -226,8 +297,11 @@ class ThickSolenoid(EMTensorField):
     expansion of the closed-form on-axis field to that order instead, valid only
     inside the bore. It converges fast well inside it: at the benchmark 4 coil
     (Rin 250 mm), within rho < 82 mm order 6 is within 3e-8 T of the shells at
-    any z, about 6x cheaper; and far from the coil a low order suffices (order 1
-    is within 3e-4 T at 800 mm from the coil center, order 4 within 1e-10 T)."""
+    any z, at about the cost of the default shells (cel, 3 steps, 8 shells), and
+    order 4 is ~2x cheaper on GPU at 8e-6 T; far from the coil a low order
+    suffices on the axis line (order 1 is within 3e-4 T at 800 mm from the coil
+    center, order 4 within 1e-10 T), but it diverges off axis beyond the radius
+    of convergence (|z| > 2L, rho > ~Rin), where the shells stay exact."""
 
     def Bz_onaxis(self, z: SFloat) -> SFloat:
         """Magnetic field on-axis (rho=0), in closed form
@@ -247,7 +321,13 @@ class ThickSolenoid(EMTensorField):
         return MU0 * self.jphi / 2 * (edge(z + halfL) - edge(z - halfL))
 
     def B_shells(
-        self, rho: SFloat, z: SFloat, num_shells: int = 8, vmap: bool = True
+        self,
+        rho: SFloat,
+        z: SFloat,
+        num_shells: int = 8,
+        vmap: bool = True,
+        method: str = "cel",
+        **options: int,
     ) -> tuple[SFloat, SFloat]:
         """Return the rho and z component of the magnetic field
 
@@ -261,7 +341,23 @@ class ThickSolenoid(EMTensorField):
             rho, z: Field point in the solenoid frame [mm]
             num_shells: Number of quadrature nodes (thin shells)
             vmap: Evaluate shells with vmap (default; faster) instead of scan
+            method: Thin-shell field: "cel" (default, :meth:`ThinShellSolenoid.B_cel`),
+                "carlson" (:meth:`ThinShellSolenoid.B_elliptic`) or "fukushima"
+                (:meth:`ThinShellSolenoid.B_fukushima`)
+            options: Truncation options for the method, e.g. ``n_iter`` for "cel".
+                For "cel" ``n_iter`` defaults to 3 here: at the benchmark 4 coil with
+                8 shells that is within 1e-12 T of Carlson in the aperture and 1e-11 T
+                at |z| > 2L for any rho, ~8x faster than Carlson. Points within ~R/3
+                of a shell near the coil ends (inside or just outside the winding)
+                need more steps; ``n_iter=7`` is exact to the shell guard.
         """
+        if method == "cel":
+            options = {"n_iter": 3, **options}
+        shell_field = {
+            "carlson": ThinShellSolenoid.B_elliptic,
+            "cel": ThinShellSolenoid.B_cel,
+            "fukushima": ThinShellSolenoid.B_fukushima,
+        }[method]
         nodes, weights = np.polynomial.legendre.leggauss(num_shells)
         half_width = (self.Rout - self.Rin) / 2
         shell_radii = (self.Rout + self.Rin) / 2 + half_width * nodes
@@ -269,7 +365,7 @@ class ThickSolenoid(EMTensorField):
 
         def shell_contrib_R(R: SFloat, dR: SFloat) -> tuple[SFloat, SFloat]:
             thin_solenoid = ThinShellSolenoid(R=R, jphi=self.jphi * dR, L=self.L)
-            return thin_solenoid.B_elliptic(rho, z)
+            return shell_field(thin_solenoid, rho, z, **options)
 
         def shell_contrib_body(
             carry: tuple[SFloat, SFloat], shell: tuple[SFloat, SFloat]
