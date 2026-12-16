@@ -12,6 +12,7 @@ The project is pre-1.0 ("Planning" status). There is no library API or CLI yet �
 
 ```bash
 uv sync                       # set up venv + install deps (includes jax via dev group)
+uv sync --extra cuda          # same, plus NVIDIA GPU support for jax (Linux, CUDA 13 driver)
 uv run pytest                 # run all tests; populates ./test_artifacts (takes a few minutes)
 uv run pytest test/jax/test_emfield.py            # one file
 uv run pytest test/jax/test_emfield.py::test_name # one test
@@ -22,6 +23,7 @@ pre-commit run --all-files    # full lint/format/validation suite
 ```
 
 Notes:
+- Plain `jax` is the CPU-only build. GPU support is the opt-in `cuda` extra (`jax[cuda13]`), so CPU-only envs are unaffected. A plain `uv sync` *removes* the CUDA packages, so pass `--extra cuda` on every sync on a GPU machine (or set `UV_EXTRA=cuda`). Check with `uv run python -c "import jax; print(jax.devices())"`, which should list a `CudaDevice`.
 - `addopts` excludes `extended`-marked tests and auto-saves benchmarks (`pytest-benchmark` → `.benchmarks/`).
 - JAX tests are skipped entirely if `jax` is not importable (see `test/jax/conftest.py`), which also enables `jax_debug_nans` for all jax tests — expect failures on any NaN.
 - Units throughout are the **CLHEP system** (MeV, ns, mm, e) via `hepunits`; import as `import hepunits as u` and write literals like `250.0 * u.mm`. `src/beamline/units.py` uses `pint` only to *define* derived constants (muon mass/charge, μ₀), then converts to CLHEP floats.
@@ -55,3 +57,28 @@ The data-flow loop is: a `Volume`/`EMTensorField` defines where fields/material 
 - Abstract base classes use `eqx.AbstractVar` for fields and `@abstractmethod`; concrete subclasses declare the real `eqx.field(...)`.
 - `references/` holds the physics papers (PDFs) behind the implementations; `notebook/` holds exploratory Jupyter notebooks (lint rules relax `print`/`isort` there). Neither is part of the package.
 - Commit messages: you MUST use `Assisted-by:` and not `Co-authored-by:` in the signature of any commit messages
+
+## Figures in pull requests
+
+Plots for a PR description go on the **`claude-assets`** branch, never in the PR's own diff. It is one append-only branch with no history in common with the code: a folder per PR, named by PR number (`34/figure.png`), holding only image files. Descriptions link each image by the commit SHA that added it:
+
+```bash
+# Without touching the working tree or index. N is the PR number.
+N=34; git fetch origin claude-assets
+export GIT_INDEX_FILE=$(mktemp -u)   # a throwaway index
+git read-tree origin/claude-assets
+git update-index --add --cacheinfo 100644,$(git hash-object -w path/to/figure.png),$N/figure.png
+commit=$(git commit-tree $(git write-tree) -p origin/claude-assets -m "PR #$N figure: <what it shows>")
+rm -f "$GIT_INDEX_FILE"; unset GIT_INDEX_FILE
+git push origin "$commit:refs/heads/claude-assets"   # a fast-forward; never force-push
+# then, in the PR description:
+# ![alt text](https://raw.githubusercontent.com/<owner>/<repo>/<commit>/$N/figure.png)
+```
+
+Repeat the `update-index` line for several figures; it also replaces a file of the same name.
+
+- Open the PR first, so its number is known; then push the figure and edit the description.
+- Only append. To update a figure, commit a new file (or a new version of it) and change the SHA in the description. Never rewrite or force-push the branch: older descriptions link to its earlier commits, and the history keeps them reachable.
+- Link by commit SHA, never by branch name, so a link keeps showing the figure it was written for.
+- A plain `git clone` fetches this branch too, so keep images small (a few hundred kB) and post only what a reviewer needs. Curated results belong in `test_artifacts/` via the tests.
+- Check that the raw URL returns HTTP 200 with `image/png` before posting.

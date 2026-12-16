@@ -69,6 +69,7 @@ from beamline.jax.integrate.propagate import frozen_status_interaction, update_s
 from beamline.jax.integrate.stepsize import BoundaryAwareStepSizeController
 from beamline.jax.kinematics import ParticleState
 from beamline.jax.types import SFloat
+from beamline.jax.util import profiling
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1,))
@@ -229,11 +230,12 @@ def _combined_sdf(
     Not detached: a step ended on a boundary ends at the crossing time, which
     depends on both the ray and the scene.
     """
-    ray = state.ray()
-    return jax.lax.min(
-        field.signed_time_to_boundary(ray),
-        material.signed_time_to_boundary(ray),
-    )
+    with jax.named_scope(profiling.BOUNDARY):
+        ray = state.ray()
+        return jax.lax.min(
+            field.signed_time_to_boundary(ray),
+            material.signed_time_to_boundary(ray),
+        )
 
 
 class StepRecord(eqx.Module):
@@ -386,62 +388,8 @@ def stochastic_solve[T: ParticleState](
     def in_material(state: ParticleState) -> Array:
         return material.contains(state.kin.p.to_cartesian3())
 
-    def substep(carry, bound):
-        """One manual solver step within a sub-interval ending at ``bound``"""
-        (
-            tprev,
-            tnext,
-            y,
-            solver_state,
-            controller_state,
-            made_jump,
-            key,
-            num_steps,
-            num_accepted,
-            record,
-        ) = carry
-        y = cast(ParticleState, y)
-
-        # Clamp the step to the interval end and (inside material) the
-        # characteristic segment length.
-        tnext_eff = jnp.minimum(tnext, bound)
-        tnext_eff = jnp.where(
-            in_material(y), jnp.minimum(tnext_eff, tprev + char_len), tnext_eff
-        )
-        # lost particles are frozen (zero derivative): skip to the interval end
-        tnext_eff = jnp.where(y.is_alive(), tnext_eff, bound)
-
-        y_ode, args = y.without_status(), ode_args(y)
-        y_cand_ode, y_error, _dense, solver_state_cand, _ = solver.step(
-            term, tprev, tnext_eff, y_ode, args, solver_state, made_jump
-        )
-        y_cand = cast(ParticleState, y_cand_ode).with_status(y.status, y.lost_at)
-        y_error = jax.tree.map(lambda x: jnp.where(jnp.isnan(x), jnp.inf, x), y_error)
-
-        keep_step, tprev_next, tnext_next, ctrl_jump, controller_state, _ = (
-            controller.adapt_step_size(
-                tprev,
-                tnext_eff,
-                y_ode,
-                y_cand_ode,
-                args,
-                y_error,
-                error_order,
-                controller_state,
-            )
-        )
-        # Step times may be boundary crossing times: keep them attached (the
-        # controller has already detached the PID's proposed step length).
-        tprev_next = jnp.minimum(tprev_next, bound)
-        controller_state = lax.stop_gradient(controller_state)
-
-        def keep(a, b):
-            return jnp.where(keep_step, a, b)
-
-        y_kept = jax.tree.map(keep, y_cand, y)
-        solver_state = jax.tree.map(keep, solver_state_cand, solver_state)
-
-        # Stochastic kick over the segment just traversed (accepted, in material).
+    def material_path(y: ParticleState, y_cand: ParticleState):
+        """Signed boundary times at both step ends and the path length in material"""
         ray0 = y.ray()
         ray1 = y_cand.ray()
         sdf0 = material.signed_time_to_boundary(ray0)
@@ -478,6 +426,68 @@ def stochastic_solve[T: ParticleState](
                 ),
             ),
         )
+        return sdf0, sdf1, thickness
+
+    def substep(carry, bound):
+        """One manual solver step within a sub-interval ending at ``bound``"""
+        (
+            tprev,
+            tnext,
+            y,
+            solver_state,
+            controller_state,
+            made_jump,
+            key,
+            num_steps,
+            num_accepted,
+            record,
+        ) = carry
+        y = cast(ParticleState, y)
+
+        # Clamp the step to the interval end and (inside material) the
+        # characteristic segment length.
+        tnext_eff = jnp.minimum(tnext, bound)
+        tnext_eff = jnp.where(
+            in_material(y), jnp.minimum(tnext_eff, tprev + char_len), tnext_eff
+        )
+        # lost particles are frozen (zero derivative): skip to the interval end
+        tnext_eff = jnp.where(y.is_alive(), tnext_eff, bound)
+
+        y_ode, args = y.without_status(), ode_args(y)
+        with jax.named_scope(profiling.SOLVER_STEP):
+            y_cand_ode, y_error, _dense, solver_state_cand, _ = solver.step(
+                term, tprev, tnext_eff, y_ode, args, solver_state, made_jump
+            )
+        y_cand = cast(ParticleState, y_cand_ode).with_status(y.status, y.lost_at)
+        y_error = jax.tree.map(lambda x: jnp.where(jnp.isnan(x), jnp.inf, x), y_error)
+
+        with jax.named_scope(profiling.STEP_CONTROL):
+            keep_step, tprev_next, tnext_next, ctrl_jump, controller_state, _ = (
+                controller.adapt_step_size(
+                    tprev,
+                    tnext_eff,
+                    y_ode,
+                    y_cand_ode,
+                    args,
+                    y_error,
+                    error_order,
+                    controller_state,
+                )
+            )
+        # Step times may be boundary crossing times: keep them attached (the
+        # controller has already detached the PID's proposed step length).
+        tprev_next = jnp.minimum(tprev_next, bound)
+        controller_state = lax.stop_gradient(controller_state)
+
+        def keep(a, b):
+            return jnp.where(keep_step, a, b)
+
+        y_kept = jax.tree.map(keep, y_cand, y)
+        solver_state = jax.tree.map(keep, solver_state_cand, solver_state)
+
+        # Stochastic kick over the segment just traversed (accepted, in material).
+        with jax.named_scope(profiling.MATERIAL_PATH):
+            sdf0, sdf1, thickness = material_path(y, y_cand)
         kick_applied = keep_step & (thickness > 0.0) & y.is_alive()
         in_mat_thickness = thickness
         thickness = jnp.where(thickness == 0.0, 1.0, thickness)
@@ -489,12 +499,14 @@ def stochastic_solve[T: ParticleState](
         # finite at p ~ 0.
         y_inside = jax.tree.map(lambda a, b: jnp.where(sdf1 < 0.0, a, b), y_kept, y)
         y_reg = y_kept.regularized()
-        params = material.interaction_params(y_inside.regularized(), thickness)
+        with jax.named_scope(profiling.INTERACTION_PARAMS):
+            params = material.interaction_params(y_inside.regularized(), thickness)
 
         y_new = y_kept
         if kick is not None:
-            key, subkey = jr.split(key)
-            y_new = kick(y_reg, params, subkey)
+            with jax.named_scope(profiling.KICK):
+                key, subkey = jr.split(key)
+                y_new = kick(y_reg, params, subkey)
 
         # Gate the whole kick on a real, accepted, in-material step (kick_applied
         # already includes keep_step, so rejected steps revert here too). This
@@ -503,16 +515,17 @@ def stochastic_solve[T: ParticleState](
 
         if record is not None:
             in_mat = in_mat_thickness > 0.0
-            record = record.append(
-                keep_step & y.is_alive(),
-                t_start=tprev,
-                t_end=tnext_eff,
-                thickness=in_mat_thickness,
-                kappa=jnp.where(in_mat, params.kappa, 0.0),
-                xi=jnp.where(in_mat, params.xi, 0.0),
-                mean_energy_loss=jnp.where(in_mat, params.mean_energy_loss, 0.0),
-                kicked=kick_applied,
-            )
+            with jax.named_scope(profiling.STEP_RECORD):
+                record = record.append(
+                    keep_step & y.is_alive(),
+                    t_start=tprev,
+                    t_end=tnext_eff,
+                    thickness=in_mat_thickness,
+                    kappa=jnp.where(in_mat, params.kappa, 0.0),
+                    xi=jnp.where(in_mat, params.xi, 0.0),
+                    mean_energy_loss=jnp.where(in_mat, params.mean_energy_loss, 0.0),
+                    kicked=kick_applied,
+                )
 
         # A kick perturbs y, so the solver's cached (FSAL) derivative is stale:
         # signal a jump so it is recomputed next step.
@@ -527,15 +540,20 @@ def stochastic_solve[T: ParticleState](
         # ranged out is frozen before the RHS is evaluated on it again (on
         # rejection y_new is y, which was already checked)
         was_alive = y_new.is_alive()
-        # Judge stopping where the kick was applied: the post-kick momentum at
-        # the inside end of the step, where its params were evaluated.
-        kicked_at = eqx.tree_at(lambda s: s.kin.p, y_new, y_inside.kin.p)
-        kicked_at = jax.tree.map(
-            lambda a, b: jnp.where(kick_applied, a, b), kicked_at, y_new
-        )
-        y_new = update_status(
-            y_new, tprev_out, aperture=aperture, material=material, kicked_at=kicked_at
-        )
+        with jax.named_scope(profiling.STATUS):
+            # Judge stopping where the kick was applied: the post-kick momentum
+            # at the inside end of the step, where its params were evaluated.
+            kicked_at = eqx.tree_at(lambda s: s.kin.p, y_new, y_inside.kin.p)
+            kicked_at = jax.tree.map(
+                lambda a, b: jnp.where(kick_applied, a, b), kicked_at, y_new
+            )
+            y_new = update_status(
+                y_new,
+                tprev_out,
+                aperture=aperture,
+                material=material,
+                kicked_at=kicked_at,
+            )
         # the cached (FSAL) derivative is stale once the particle is frozen
         made_jump = made_jump | (was_alive & ~y_new.is_alive())
 
@@ -595,6 +613,7 @@ def stochastic_solve[T: ParticleState](
             y.status,
             y.lost_at,
             finished,
+            carry[7],
         )
 
     init_carry = (
@@ -609,9 +628,10 @@ def stochastic_solve[T: ParticleState](
         jnp.array(0),
         StepRecord.empty(record_steps) if record_steps > 0 else None,
     )
-    final_carry, (saved_p, saved_t, saved_w, saved_status, saved_lost, finished) = (
-        lax.scan(integrate_interval, init_carry, cts[1:])
-    )
+    (
+        final_carry,
+        (saved_p, saved_t, saved_w, saved_status, saved_lost, finished, steps_so_far),
+    ) = lax.scan(integrate_interval, init_carry, cts[1:])
 
     # Prepend the start state (at cts[0]) to the per-interval endpoints.
     save_p = jnp.concatenate([start.kin.p.coords[None], saved_p], axis=0)
@@ -635,6 +655,12 @@ def stochastic_solve[T: ParticleState](
     )
     stats = {
         "num_steps": final_carry[7],
+        # Inner-loop iterations in each sub-interval (len(cts) - 1): every solver
+        # step, accepted or rejected, including those of lost (frozen) particles.
+        # This is a cost measure, not physics: under vmap the inner while loop
+        # runs until the slowest particle of the batch is done, so a batch's cost
+        # tracks the per-interval maximum of this over particles.
+        "num_steps_per_interval": jnp.diff(steps_so_far, prepend=0),
         "num_accepted_steps": final_carry[8],
         "num_rejected_steps": final_carry[7] - final_carry[8],
         "num_unfinished_intervals": jnp.sum(~finished),

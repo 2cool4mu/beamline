@@ -35,7 +35,6 @@ def test_benchmark_4_cooling_cell_no_absorber(artifacts_dir):
     beam = cc.make_beam(
         jr.key(SEED),
         N_BEAM,
-        momentum=cc.REF_MOMENTUM,
         beta_perp=107.0 * u.mm,
         eps_perp=2.5e-3 * u.mm,
         sigma_t=0.003532 * u.ns,

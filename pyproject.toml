@@ -33,6 +33,8 @@ dependencies = [
 
 [project.optional-dependencies]
 jax = ["jax", "diffrax", "equinox", "jaxtyping", "quadax"]
+# Opt-in NVIDIA GPU support for jax (CUDA 13 wheels exist for Linux only): uv sync --extra cuda
+cuda = ["beamline[jax]", "jax[cuda13]; sys_platform == 'linux'"]
 usd = ["usd-core", "pillow"]
 
 [dependency-groups]

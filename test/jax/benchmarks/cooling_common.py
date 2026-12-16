@@ -12,11 +12,17 @@ import jax.random as jr
 import numpy as np
 from matplotlib import pyplot as plt
 
+from beamline.jax.absorber.material import MATERIALS
 from beamline.jax.absorber.scattering import (
     highland_scattering_sampler,  # noqa: F401
     mixture_scattering_sampler,
 )
 from beamline.jax.absorber.straggling import landau_energy_loss_sampler
+from beamline.jax.absorber.volume import (
+    AbsorberCylinder,
+    StackedMaterialVolume,
+    TransformMaterialVolume,
+)
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Transform
 from beamline.jax.emfield import EMTensorField, StackedField, SumField, TransformEMField
 from beamline.jax.integrate.stochastic import (
@@ -55,6 +61,11 @@ N_FRINGE = 3  # cells added up and downstream for correct fringe overlap
 ABSORBER_HALF = 5.0 * u.mm  # half the Table 5 thickness, one at each end
 RF_PHASE_DEG = 20.0  # Table 4, relative to bunching mode
 REF_MOMENTUM = 200.0 * u.MeV
+# Table 5 nominal-emittance beam: the defaults of make_beam
+NOMINAL_BETA_PERP = 107.0 * u.mm
+NOMINAL_EPS_PERP = 2.5 * u.mm
+NOMINAL_SIGMA_T = 0.1117 * u.ns
+NOMINAL_SIGMA_E = 11.68 * u.MeV
 
 
 def reference_muon() -> MuonStateDz:
@@ -115,9 +126,18 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
 
 
 def make_beam(
-    key, n: int, *, momentum, beta_perp, eps_perp, sigma_t, sigma_E
+    key,
+    n: int,
+    *,
+    momentum: float = REF_MOMENTUM,
+    beta_perp: float = NOMINAL_BETA_PERP,
+    eps_perp: float = NOMINAL_EPS_PERP,
+    sigma_t: float = NOMINAL_SIGMA_T,
+    sigma_E: float = NOMINAL_SIGMA_E,
 ) -> MuonStateDz:
     """Cylindrically symmetric Gaussian beam with alpha = 0 and L_kin = 0.
+
+    The defaults are the Table 5 nominal-emittance beam of benchmark 4.
 
         sigma_x  = sqrt(beta_perp * eps_perp * m / p)
         sigma_px = sqrt(eps_perp * m * p / beta_perp)
@@ -158,6 +178,26 @@ def make_beam(
         )
 
     return one(x, y, ct, px, py, pz)
+
+
+def cell_absorbers(material_name: str = "lithium_hydride_LiH") -> StackedMaterialVolume:
+    """Benchmark 4 absorbers: half the Table 5 thickness at each end of the cell,
+    so the beam crosses one full absorber length per cell (one vmapped volume)"""
+    material = MATERIALS[material_name]
+
+    def place(zc):
+        return TransformMaterialVolume(
+            transform=Transform.make_translation(z=zc),
+            material=AbsorberCylinder(
+                material=material, radius=APERTURE, length=ABSORBER_HALF
+            ),
+        )
+
+    return StackedMaterialVolume(
+        volumes=eqx.filter_vmap(place)(
+            jnp.array([ABSORBER_HALF / 2, CELL_LENGTH - ABSORBER_HALF / 2])
+        )
+    )
 
 
 def write_cell_artifacts(artifacts_dir, stem, zs, track, survived, metadata):
