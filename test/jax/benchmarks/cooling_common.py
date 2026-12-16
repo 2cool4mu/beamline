@@ -12,11 +12,17 @@ import jax.random as jr
 import numpy as np
 from matplotlib import pyplot as plt
 
+from beamline.jax.absorber.material import MATERIALS
 from beamline.jax.absorber.scattering import (
     highland_scattering_sampler,  # noqa: F401
     mixture_scattering_sampler,
 )
 from beamline.jax.absorber.straggling import landau_energy_loss_sampler
+from beamline.jax.absorber.volume import (
+    AbsorberCylinder,
+    StackedMaterialVolume,
+    TransformMaterialVolume,
+)
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Transform
 from beamline.jax.emfield import EMTensorField, StackedField, SumField, TransformEMField
 from beamline.jax.integrate.stochastic import (
@@ -66,7 +72,11 @@ def reference_muon() -> MuonStateDz:
     )
 
 
-def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
+def cooling_cell_field(
+    phase_deg: SFloat = RF_PHASE_DEG,
+    jphi: SFloat = SOLENOID.jphi,
+    E0: SFloat = 30.0 * u.MV / u.m,
+) -> EMTensorField:
     """Coils plus the three-cell RF cavity for the demonstrator cell.
 
     Coils alternate polarity with an 800 mm period. N_FRINGE cells are added
@@ -83,8 +93,8 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
     phase_turns = phase_deg / 360.0
 
     # Coils: one list, stacked, because they are the expensive part to compile.
-    coil_pos = SOLENOID
-    coil_neg = eqx.tree_at(lambda s: s.jphi, SOLENOID, -SOLENOID.jphi)
+    coil_pos = eqx.tree_at(lambda s: s.jphi, SOLENOID, jphi)
+    coil_neg = eqx.tree_at(lambda s: s.jphi, SOLENOID, -jphi)
     coils = [
         TransformEMField(
             transform=Transform.make_translation(z=zc + n * CELL_LENGTH),
@@ -101,7 +111,7 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
             field=PillboxCavity(
                 length=183.6 * u.mm,
                 frequency=frequency,
-                E0=30.0 * u.MV / u.m,
+                E0=E0,
                 mode="TM",
                 m=0,
                 n=1,
@@ -112,6 +122,31 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
 
     cavities = StackedField(fields=eqx.filter_vmap(place_cavity)(jnp.array(RF_CENTERS)))
     return SumField([StackedField.stack(coils), cavities])
+
+
+def cooling_cell_absorbers(
+    half_thickness: SFloat = ABSORBER_HALF,
+) -> StackedMaterialVolume:
+    """LiH absorbers at both cell ends: the beam crosses 2 * half_thickness
+
+    The cell is cut through the middle of the full absorber that sits at each
+    cell boundary, so a beam starting at z = 0 starts at that absorber's
+    mid-plane. The first absorber is modelled whole, centred on z = 0, so the
+    start is inside the material rather than on a face; the beam only crosses
+    its downstream half. The last is the upstream half of the next one, flush
+    with the cell end. The material is PDG LiH, as in the benchmark 4 test.
+    """
+    lih = MATERIALS["lithium_hydride_LiH"]
+
+    def place(zc: SFloat, length: SFloat) -> TransformMaterialVolume:
+        return TransformMaterialVolume(
+            transform=Transform.make_translation(z=zc),
+            material=AbsorberCylinder(material=lih, radius=APERTURE, length=length),
+        )
+
+    centers = jnp.stack([0.0 * u.mm, CELL_LENGTH - half_thickness / 2])
+    lengths = jnp.stack([2 * half_thickness, half_thickness])
+    return StackedMaterialVolume(volumes=eqx.filter_vmap(place)(centers, lengths))
 
 
 def make_beam(
