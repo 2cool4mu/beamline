@@ -274,6 +274,28 @@ def z_window(stack: StackedField, zc: jax.Array, z: SFloat, k: int) -> StackedFi
     return StackedField(fields=eqx.combine(arrays, static))
 
 
+def z_ring(
+    stack: StackedField, zc: jax.Array, z: SFloat, k_inner: int, k_outer: int
+) -> StackedField:
+    """The members of ``z_window(..., k_outer)`` not in ``z_window(..., k_inner)``
+
+    k_outer - k_inner members (both clipped to the stack size), gathered by index:
+    the inner window always lies inside the outer one, so the ring is the outer
+    window with the inner run skipped. Lets tiers of a stack be evaluated
+    disjointly, each member once.
+    """
+    n = zc.shape[0]
+    k_inner, k_outer = min(k_inner, n), min(k_outer, n)
+    c = jnp.searchsorted(zc, z)
+    i0_out = jnp.clip(c - k_outer // 2, 0, n - k_outer)
+    i0_in = jnp.clip(c - k_inner // 2, 0, n - k_inner)
+    j = jnp.arange(k_outer - k_inner)
+    idx = i0_out + j + jnp.where(j >= i0_in - i0_out, k_inner, 0)
+    arrays, static = eqx.partition(stack.fields, eqx.is_array)
+    arrays = jax.tree.map(lambda a: a[idx], arrays)
+    return StackedField(fields=eqx.combine(arrays, static))
+
+
 def sorted_stack(
     fields: Sequence[EMTensorField], zc: Sequence[float]
 ) -> tuple[StackedField, jax.Array]:

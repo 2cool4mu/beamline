@@ -93,14 +93,16 @@ def cooling_cell_field(
     boundaries are right (section 4).
 
     coil_model "tiered" (default) evaluates the coils as
-    :class:`~beamline.jax.magnet.solenoid.TieredSolenoids` (the 8 nearest at rho
-    expansion order 6, the rest at order 2 here) and the cavities through a
+    :class:`~beamline.jax.magnet.solenoid.TieredSolenoids` (its default tiers:
+    the 4 nearest from cel shells, the rest with fewer shells here) and the
+    cavities through a
     :class:`~beamline.jax.emfield.WindowedField`, so the cost does not grow with
-    the number of cells. It tracks within about 0.001 um of "elliptic" (every coil
+    the number of cells. It tracks within about 1e-4 um of "elliptic" (every coil
     from elliptic-integral shells, by default Bulirsch's cel with 3 steps and 8
     shells, and every cavity). For this cell's 14 coils the two cost about the
-    same (0.5 ms per particle on GPU, 30 ms on CPU; Carlson shells take 4 and
-    184 ms); "elliptic" grows with the channel length and "tiered" does not.
+    same (0.47 and 0.51 ms per particle on GPU, 30 ms on CPU; Carlson shells take
+    4 and 184 ms); "elliptic" grows with the channel length and "tiered" does
+    not.
 
     Each cavity's phase is derived from the reference particle's arrival time
     at that cavity's own center. This reproduces the required 180 deg adjacent

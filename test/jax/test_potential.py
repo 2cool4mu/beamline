@@ -17,8 +17,14 @@ from beamline.jax.magnet.loop import WireLoop
 from beamline.jax.magnet.solenoid import ThickSolenoid, ThinShellSolenoid
 from beamline.jax.rfcavity.pillbox import PillboxCavity
 
+# Exact cel steps, so the field matches the (Carlson) shell potential near the
+# winding too: the default cel3x8 is approximate there
 THICK = ThickSolenoid(
-    Rin=250.0 * u.mm, Rout=419.3 * u.mm, jphi=500.0 * u.A / u.mm**2, L=140.0 * u.mm
+    Rin=250.0 * u.mm,
+    Rout=419.3 * u.mm,
+    jphi=500.0 * u.A / u.mm**2,
+    L=140.0 * u.mm,
+    model="cel7x8",
 )
 LOOP = WireLoop(R=200.0 * u.mm, I=1.0e5 * u.A)
 FIELDS = {

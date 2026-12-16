@@ -8,7 +8,7 @@ import pytest
 
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Tangent, Transform
 from beamline.jax.emfield import StackedField, TransformEMField, WindowedField
-from beamline.jax.magnet.solenoid import ThickSolenoid, TieredSolenoids, with_order
+from beamline.jax.magnet.solenoid import ThickSolenoid, TieredSolenoids, with_model
 from beamline.jax.rfcavity.pillbox import PillboxCavity
 
 # Benchmark 4 coil: 22 T on axis, bore 250 mm, beam within 81.6 mm
@@ -97,12 +97,12 @@ def test_thick_solenoid_rho_expansion(order: int, tol_T: float):
     the elliptic shells, at any z (worst at the coil's own center)"""
     pts = _points(jr.key(1), 400, -1.5 * PITCH, 1.5 * PITCH, APERTURE)
     B_shells = _B(COIL, pts)
-    B_series = _B(with_order(COIL, order), pts)
+    B_series = _B(with_model(COIL, f"axial{order}"), pts)
     assert jnp.abs(B_shells).max() > 20 * u.tesla
     assert jnp.abs(B_series - B_shells).max() < tol_T * u.tesla
 
 
-def _lattice(n_coils: int, order: int | None = None) -> list[TransformEMField]:
+def _lattice(n_coils: int, model: str = "cel3x8") -> list[TransformEMField]:
     coils = []
     for i in range(n_coils):
         coil = ThickSolenoid(
@@ -110,7 +110,7 @@ def _lattice(n_coils: int, order: int | None = None) -> list[TransformEMField]:
             Rout=COIL.Rout,
             jphi=COIL.jphi * (-1) ** i,
             L=COIL.L,
-            order=order,
+            model=model,
         )
         coils.append(
             TransformEMField(
@@ -124,21 +124,37 @@ def test_tiered_solenoids_one_tier_is_the_stack():
     n = 12
     zc = [i * PITCH for i in range(n)]
     pts = _points(jr.key(2), 200, 4 * PITCH, 7 * PITCH, APERTURE)
-    full = StackedField.stack(_lattice(n, order=6))
-    tiered = TieredSolenoids.from_fields(_lattice(n), zc, tiers=((n, 6),))
+    full = StackedField.stack(_lattice(n, "axial6"))
+    tiered = TieredSolenoids.from_fields(_lattice(n), zc, tiers=((n, "axial6"),))
     assert jnp.allclose(_B(full, pts), _B(tiered, pts), rtol=1e-12, atol=0.0)
 
 
-def test_tiered_solenoids_accuracy_and_gradient():
-    """Near coils at order 6, the rest at order 2 and 1, against every coil from
-    elliptic shells; also the gradient with respect to the current"""
-    n = 24
+@pytest.mark.parametrize(
+    "z_range", [(-PITCH, PITCH), (5 * PITCH, 7 * PITCH), (10 * PITCH, 12 * PITCH)]
+)
+def test_tiered_solenoids_rings_cover_each_coil_once(z_range):
+    """Disjoint tiers with one model sum to the full stack, also where the windows
+    clip at either end of the stack"""
+    n = 12
     zc = [i * PITCH for i in range(n)]
-    pts = _points(jr.key(3), 100, 11 * PITCH, 12 * PITCH, APERTURE)
-    tiers = ((8, 6), (16, 2), (n, 1))
+    pts = _points(jr.key(4), 100, *z_range, APERTURE)
+    full = StackedField.stack(_lattice(n))
+    tiers = ((3, "cel3x8"), (6, "cel3x8"), (n, "cel3x8"))
+    tiered = TieredSolenoids.from_fields(_lattice(n), zc, tiers=tiers)
+    assert jnp.allclose(_B(full, pts), _B(tiered, pts), rtol=1e-10, atol=1e-12)
+
+
+def test_tiered_solenoids_accuracy_and_gradient():
+    """The default tiers (near cel shells, then fewer shells, then the multipole)
+    against every coil from cel3x8 shells; also the gradient with respect to the
+    current"""
+    n = 80
+    zc = [i * PITCH for i in range(n)]
+    pts = _points(jr.key(3), 100, 39 * PITCH, 40 * PITCH, APERTURE)
+    tiers = ((4, "cel3x8"), (32, "cel2x4"), (n, "multipole7"))
     full = StackedField.stack(_lattice(n))
     tiered = TieredSolenoids.from_fields(_lattice(n), zc, tiers=tiers)
-    assert jnp.abs(_B(tiered, pts) - _B(full, pts)).max() < 1e-6 * u.tesla
+    assert jnp.abs(_B(tiered, pts) - _B(full, pts)).max() < 1e-9 * u.tesla
 
     def loss(scale, field_of):
         return jnp.sum(_B(field_of(scale), pts) ** 2)
@@ -171,10 +187,14 @@ def test_tiered_solenoids_accuracy_and_gradient():
 @pytest.mark.parametrize(
     ("n", "tiers", "expected"),
     [
-        (14, ((8, 6), (32, 2), (256, 1)), ((8, 6), (14, 2))),
-        (400, ((8, 6), (32, 2), (256, 1)), ((8, 6), (32, 2), (256, 1))),
-        (8, ((8, 6), (32, 2)), ((8, 6),)),
-        (20, ((8, 6), (8, 2), (256, 1)), ((8, 6), (20, 1))),
+        (14, ((8, "axial6"), (32, "axial2")), ((8, "axial6"), (14, "axial2"))),
+        (400, ((4, "cel3x8"), (32, "cel2x4")), ((4, "cel3x8"), (32, "cel2x4"))),
+        (8, ((8, "axial6"), (32, "axial2")), ((8, "axial6"),)),
+        (
+            20,
+            ((8, "axial6"), (8, "axial2"), (256, "axial1")),
+            ((8, "axial6"), (20, "axial1")),
+        ),
     ],
 )
 def test_tiered_solenoids_effective_tiers(n, tiers, expected):
@@ -182,3 +202,27 @@ def test_tiered_solenoids_effective_tiers(n, tiers, expected):
     zc = [i * PITCH for i in range(n)]
     tiered = TieredSolenoids.from_fields(_lattice(n), zc, tiers=tiers)
     assert tiered.effective_tiers() == expected
+
+
+@pytest.mark.parametrize(
+    ("r_min", "nmax", "tol_T"), [(1600, 7, 1e-5), (6400, 7, 1e-11)]
+)
+def test_thick_solenoid_multipole(r_min: float, nmax: int, tol_T: float):
+    """The exterior multipole against Carlson shells beyond r_min, rho up to 1 m"""
+    rho, z = jnp.meshgrid(
+        jnp.linspace(0.0, 1000.0, 21),
+        jnp.concatenate(
+            [-jnp.geomspace(r_min, 4 * r_min, 21), jnp.geomspace(r_min, 4 * r_min, 21)]
+        ),
+        indexing="ij",
+    )
+    ref = jnp.vectorize(
+        lambda r, z: COIL.B_shells(r, z, num_shells=32, method="carlson")
+    )
+    mp = jnp.vectorize(lambda r, z: COIL.B_multipole(r, z, nmax))
+    for a, b in zip(ref(rho, z), mp(rho, z), strict=True):
+        assert jnp.abs(a - b).max() < tol_T * u.tesla
+    # on axis it is the closed form's series
+    zs = jnp.array([-4 * r_min, r_min, 2 * r_min])
+    Bz = jax.vmap(lambda z: COIL.B_multipole(0.0, z, nmax)[1])(zs)
+    assert Bz == pytest.approx(COIL.Bz_onaxis(zs), rel=1e-3 if r_min < 2000 else 1e-10)
