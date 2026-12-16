@@ -14,6 +14,7 @@ It is good for small x
 
 from __future__ import annotations
 
+import math
 from functools import partial
 
 import jax
@@ -350,8 +351,8 @@ def _jv_small_asymptotic(v: SInt, x: SFloat) -> SFloat:
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(0,))
-def jv(v: SInt, x: SFloat) -> SFloat:
-    """Compute the Bessel function J_v(x)
+def _jv_traced(v: SInt, x: SFloat) -> SFloat:
+    """J_v(x) for an order that may be traced: every branch is evaluated
 
     Uses recurrence relations to compute J_v from J_0 and J_1.
     This does not yet handle orders other than integers.
@@ -397,13 +398,125 @@ def jv(v: SInt, x: SFloat) -> SFloat:
     )
 
 
-@jv.defjvp
+@_jv_traced.defjvp
 def _jv_jvp_fwd(v: SInt, primals, tangents):
     (x,) = primals
     (dx,) = tangents
-    y = jv(v, x)
-    dydx = (jv(v - 1, x) - jv(v + 1, x)) / 2
+    y = _jv_traced(v, x)
+    dydx = (_jv_traced(v - 1, x) - _jv_traced(v + 1, x)) / 2
     return y, dx * dydx
+
+
+def _j1_over_x(x: SFloat, j1: SFloat) -> SFloat:
+    """J_1(x) / x from J_1(x): its Taylor series in x^2 below |x| = 0.1, where
+    the quotient (and its derivatives) would cancel"""
+    x2 = x * x
+    small = x2 < _SMALL_X2
+    q = x2 / 4
+    series = (1 - q / 2 * (1 - q / 6 * (1 - q / 12 * (1 - q / 20)))) / 2
+    return jnp.where(small, series, j1 / jnp.where(small, 1.0, x))
+
+
+@jax.custom_jvp
+def j0(x: SFloat) -> SFloat:
+    """J_0(x), with J_0' = -J_1 as its derivative rule"""
+    return _j0(jnp.abs(x))
+
+
+@j0.defjvp
+def _j0_jvp(primals, tangents):
+    (x,), (dx,) = primals, tangents
+    return j0(x), -j1(x) * dx
+
+
+@jax.custom_jvp
+def j1(x: SFloat) -> SFloat:
+    """J_1(x), with J_1' = J_0 - J_1 / x as its derivative rule"""
+    return jnp.sign(x) * _j1(jnp.abs(x))
+
+
+@j1.defjvp
+def _j1_jvp(primals, tangents):
+    (x,), (dx,) = primals, tangents
+    y = j1(x)
+    return y, (j0(x) - _j1_over_x(x, y)) * dx
+
+
+_SERIES_TERMS = 25
+"""Terms of the power series used below x = v + 2 (x < 12 for v <= 10)"""
+
+
+def _jn_series(n: int, x: SFloat) -> SFloat:
+    """J_n(x) = sum_k (-x^2/4)^k (x/2)^n / (k! (n + k)!), static n >= 0"""
+    q = -(x * x) / 4
+    term = (x / 2) ** n / math.factorial(n)
+    total = term
+    for k in range(1, _SERIES_TERMS):
+        term = term * q / (k * (n + k))
+        total = total + term
+    return total
+
+
+def _jn_triple(v: int, x: SFloat) -> tuple[SFloat, SFloat, SFloat]:
+    """J_{v-1}, J_v, J_{v+1} at x >= 0 for a static order v >= 1, loops unrolled
+
+    The power series below x = v + 2, where forward recurrence is unstable (it
+    is only stable for x above the order); forward recurrence from J_0, J_1 above.
+    """
+    series = x < v + 2
+    # keep each unused branch finite (and its gradient)
+    xs = jnp.where(series, x, 0.0)
+    xf = jnp.where(series, v + 2.0, x)
+    a, b = _j0(xf), _j1(xf)
+    fwd = [a, b]
+    for n in range(1, v + 1):
+        a, b = b, 2 * n / xf * b - a
+        fwd.append(b)
+    out = [jnp.where(series, _jn_series(k, xs), fwd[k]) for k in (v - 1, v, v + 1)]
+    return out[0], out[1], out[2]
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _jn_static(v: int, x: SFloat) -> SFloat:
+    """J_v(x) for a static integer order v >= 2"""
+    xfact = (-1.0) ** v
+    return jnp.where(x < 0, xfact, 1.0) * _jn_triple(v, jnp.abs(x))[1]
+
+
+@_jn_static.defjvp
+def _jn_static_jvp(v: int, primals, tangents):
+    (x,), (dx,) = primals, tangents
+    jm, j, jp = _jn_triple(v, jnp.abs(x))
+    # J_v(-x) = (-1)^v J_v(x), so the derivative has the opposite parity
+    neg = x < 0
+    y = jnp.where(neg, (-1.0) ** v, 1.0) * j
+    dy = jnp.where(neg, (-1.0) ** (v + 1), 1.0) * (jm - jp) / 2
+    return y, dy * dx
+
+
+def jv(v: int | SInt, x: SFloat) -> SFloat:
+    """Compute the Bessel function J_v(x) of integer order
+
+    A Python int order is dispatched statically: :func:`j0` and :func:`j1`
+    directly, otherwise unrolled recurrences that also give the derivative.
+    A traced order evaluates every branch, with while loops.
+
+    Args:
+        v: Order of the Bessel function (integer)
+        x: Real valued input
+
+    Returns:
+        J_v(x) values
+    """
+    if isinstance(v, int):
+        sign = (-1.0) ** v if v < 0 else 1.0
+        n = abs(v)
+        if n == 0:
+            return j0(x)
+        if n == 1:
+            return sign * j1(x)
+        return sign * _jn_static(n, x)
+    return _jv_traced(v, x)
 
 
 _SMALL_X2 = 1e-2
@@ -429,6 +542,6 @@ def j0_j1x(x2: SFloat) -> tuple[SFloat, SFloat]:
     j1x_series = (1 - q / 2 * (1 - q / 6 * (1 - q / 12 * (1 - q / 20)))) / 2
     # double-where: keep the jv branch (and its gradient) away from x = 0
     x = jnp.sqrt(jnp.where(small, _SMALL_X2, x2))
-    j0 = jv(0, x)
-    j1x = jv(1, x) / x
-    return jnp.where(small, j0_series, j0), jnp.where(small, j1x_series, j1x)
+    j0x = j0(x)
+    j1x = j1(x) / x
+    return jnp.where(small, j0_series, j0x), jnp.where(small, j1x_series, j1x)
