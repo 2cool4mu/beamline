@@ -440,7 +440,7 @@ class Transform(eqx.Module):
     translation: Cartesian4
     """Translation vector [mm]"""
     rotation: Rot4Matrix
-    """Rotation matrix (4x4)"""
+    """Rotation matrix (4x4), orthogonal: :meth:`to_local` inverts it by transposing"""
 
     @classmethod
     def make_axis_angle(
@@ -482,11 +482,12 @@ class Transform(eqx.Module):
 
     def to_local(self, point: Cartesian) -> Cartesian:
         if isinstance(point, Cartesian4):
-            xyzl = jnp.linalg.inv(self.rotation) @ (
-                point.coords - self.translation.coords
-            )
+            # rotation is orthogonal: its transpose is its inverse. (A general
+            # inverse, jnp.linalg.inv, ran a batched LU solve per call, ~25% of
+            # GPU time in benchmark 4.)
+            xyzl = self.rotation.T @ (point.coords - self.translation.coords)
         elif isinstance(point, Cartesian3):
-            xyzl = jnp.linalg.inv(self.rotation)[:3, :3] @ (
+            xyzl = self.rotation[:3, :3].T @ (
                 point.coords - self.translation.coords[:3]
             )
         else:

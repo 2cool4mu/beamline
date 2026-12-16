@@ -24,14 +24,20 @@ from beamline.jax.absorber.volume import (
     TransformMaterialVolume,
 )
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Transform
-from beamline.jax.emfield import EMTensorField, StackedField, SumField, TransformEMField
+from beamline.jax.emfield import (
+    EMTensorField,
+    StackedField,
+    SumField,
+    TransformEMField,
+    WindowedField,
+)
 from beamline.jax.integrate.stochastic import (
     StochasticKick,
     energy_loss_kick,
     scattering_kick,
 )
 from beamline.jax.kinematics import MuonStateDz
-from beamline.jax.magnet.solenoid import ThickSolenoid
+from beamline.jax.magnet.solenoid import ThickSolenoid, TieredSolenoids
 from beamline.jax.rfcavity.pillbox import PillboxCavity
 from beamline.jax.types import SFloat
 from beamline.jax.util.beam import beam_moments
@@ -77,12 +83,26 @@ def reference_muon() -> MuonStateDz:
     )
 
 
-def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
+def cooling_cell_field(
+    phase_deg: float = RF_PHASE_DEG, coil_model: str = "tiered"
+) -> EMTensorField:
     """Coils plus the three-cell RF cavity for the demonstrator cell.
 
     Coils alternate polarity with an 800 mm period. N_FRINGE cells are added
     up and downstream so the overlapping fringe fields at the tracking
     boundaries are right (section 4).
+
+    coil_model "tiered" (default) evaluates the coils as
+    :class:`~beamline.jax.magnet.solenoid.TieredSolenoids` (its default tiers:
+    the 4 nearest from cel shells, the rest with fewer shells here) and the
+    cavities through a
+    :class:`~beamline.jax.emfield.WindowedField`, so the cost does not grow with
+    the number of cells. It tracks within about 1e-4 um of "elliptic" (every coil
+    from elliptic-integral shells, by default Bulirsch's cel with 3 steps and 8
+    shells, and every cavity). For this cell's 14 coils the two cost about the
+    same (0.47 and 0.51 ms per particle on GPU, 30 ms on CPU; Carlson shells take
+    4 and 184 ms); "elliptic" grows with the channel length and "tiered" does
+    not.
 
     Each cavity's phase is derived from the reference particle's arrival time
     at that cavity's own center. This reproduces the required 180 deg adjacent
@@ -121,8 +141,25 @@ def cooling_cell_field(phase_deg: float = RF_PHASE_DEG) -> EMTensorField:
             ),
         )
 
-    cavities = StackedField(fields=eqx.filter_vmap(place_cavity)(jnp.array(RF_CENTERS)))
-    return SumField([StackedField.stack(coils), cavities])
+    if coil_model == "elliptic":
+        cavities = StackedField(
+            fields=eqx.filter_vmap(place_cavity)(jnp.array(RF_CENTERS))
+        )
+        return SumField([StackedField.stack(coils), cavities])
+    if coil_model != "tiered":
+        msg = f"unknown coil_model {coil_model!r}"
+        raise ValueError(msg)
+    coil_z = [
+        zc + n * CELL_LENGTH for n in range(-N_FRINGE, N_FRINGE + 1) for zc in COIL_Z
+    ]
+    return SumField(
+        [
+            TieredSolenoids.from_fields(coils, coil_z),
+            WindowedField.from_fields(
+                [place_cavity(z) for z in RF_CENTERS], RF_CENTERS
+            ),
+        ]
+    )
 
 
 def make_beam(

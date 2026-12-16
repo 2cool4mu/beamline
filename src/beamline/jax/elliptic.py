@@ -16,8 +16,10 @@ https://arxiv.org/abs/math/9409227
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
+from beamline.jax import _fukushima_coeffs as _fc
 from beamline.jax.types import SFloat, eps_of
 
 
@@ -854,3 +856,144 @@ def elliptic_kepi_fwd(primals, tangents):
         dE_dk * dk,
         dPi_dk * dk + dPi_dn * dn,
     )
+
+
+def cel(kc: SFloat, p: SFloat, a: SFloat, b: SFloat, n_iter: int = 7) -> SFloat:
+    r"""Bulirsch's general complete elliptic integral, for p > 0
+
+    $$ \mathrm{cel}(k_c, p, a, b) = \int_0^{\pi/2}
+       \frac{a \cos^2\theta + b \sin^2\theta}
+            {(\cos^2\theta + p \sin^2\theta)\sqrt{\cos^2\theta + k_c^2 \sin^2\theta}}
+       d\theta $$
+
+    By Bartky's transformation, an AGM-like iteration that converges quadratically.
+    A fixed number of steps, so it is differentiable by plain autodiff and has no
+    while loop: 3 steps reach double precision for k_c >~ 0.5, 5 for k_c >~ 0.1,
+    and the default 7 for k_c >~ 1e-6.
+
+    References:
+        Bulirsch, Numer. Math. 7, 78 (1965); 13, 305 (1969)
+        Derby and Olbert, Am. J. Phys. 78, 229 (2010), https://arxiv.org/abs/0909.3880
+    """
+    k = jnp.abs(kc)
+    pp = jnp.sqrt(p)
+    bb = b / pp
+    em = jnp.ones_like(k)
+    f = a
+    aa = a + bb / pp
+    g = k / pp
+    bb = 2 * (bb + f * g)
+    pp = g + pp
+    em = k + em
+    kk = k
+    for _ in range(n_iter):
+        k = 2 * jnp.sqrt(kk)
+        kk = k * em
+        f = aa
+        aa = aa + bb / pp
+        g = kk / pp
+        bb = 2 * (bb + f * g)
+        pp = g + pp
+        em = k + em
+    return (jnp.pi / 2) * (bb + aa * em) / (em * (em + pp))
+
+
+def _horner(coeffs: jax.Array, x: SFloat) -> SFloat:
+    """Polynomial with coefficients (..., order) lowest first, at x"""
+    out = coeffs[..., -1]
+    for i in range(coeffs.shape[-1] - 2, -1, -1):
+        out = out * x + coeffs[..., i]
+    return out
+
+
+def _pad(rows: list[list[float]]) -> np.ndarray:
+    width = max(map(len, rows))
+    return np.array([r + [0.0] * (width - len(r)) for r in rows])
+
+
+_FK_EDGES = np.array(_fc.EDGES[1:-1])
+_FK_CENTRES = np.array(_fc.CENTRES)
+_FK_B = _pad(_fc.B_TAYLOR + _fc.D_TAYLOR)[: len(_fc.B_TAYLOR)]
+_FK_D = _pad(_fc.B_TAYLOR + _fc.D_TAYLOR)[len(_fc.B_TAYLOR) :]
+
+
+def ellipbd(mc: SFloat) -> tuple[SFloat, SFloat]:
+    """Fukushima's associate complete elliptic integrals B(m), D(m), with m = 1 - mc
+
+    B(m) = (E - mc K) / m and D(m) = (K - E) / m, so K = B + D and E = B + mc D,
+    without cancellation for small m. Taking the complementary parameter keeps
+    full relative precision near m = 1.
+
+    Piecewise: Taylor series about the centres of 20 intervals of m in [0, 0.9),
+    and above that the logarithmic form in X = -ln(mc / 16) of Fukushima's eq. 9.
+    Coefficients are from ``scripts/gen_fukushima_coeffs.py``, accurate to ~1e-17.
+
+    References:
+        Fukushima, Celest. Mech. Dyn. Astron. 105, 305 (2009)
+        Fukushima, ARITH 22 (2015), https://doi.org/10.1109/ARITH.2015.15
+    """
+    m = 1 - mc
+    i = jnp.searchsorted(_FK_EDGES, m, side="right")
+    dm = m - jnp.asarray(_FK_CENTRES)[i]
+    B_t = _horner(jnp.asarray(_FK_B)[i], dm)
+    D_t = _horner(jnp.asarray(_FK_D)[i], dm)
+
+    # K diverges at mc = 0: clamp to keep both branches finite
+    mcs = jnp.maximum(mc, jnp.finfo(jnp.result_type(mc)).tiny)
+    X = jnp.log(16.0) - jnp.log(mcs)
+    KX, K0, EX, E0 = (_horner(jnp.asarray(p), mcs) for p in _fc.LOG_POLYS)
+    K = KX * X + K0
+    E = EX * X + E0
+    log = m >= _fc.EDGES[-1]
+    m_l = jnp.where(log, m, 1.0)  # no 0 / 0 at m = 0 in the unused branch
+    B_l = (E - mcs * K) / m_l
+    D_l = (K - E) / m_l
+
+    return jnp.where(log, B_l, B_t), jnp.where(log, D_l, D_t)
+
+
+def ellipj_neg(
+    y: SFloat, m: SFloat, B: SFloat, D: SFloat, n_half: int = 6, n_terms: int = 12
+) -> SFloat:
+    """Fukushima's associate complete integral of the third kind J(n|m), for n = m y <= 0
+
+    J(n|m) = (Pi(n|m) - K(m)) / n = R_J(0, 1 - m, 1, 1 - n) / 3. Halves the argument
+    a (with y = sn^2(a|m)) ``n_half`` times, sums ``n_terms`` of the Maclaurin series
+    in y (eq. 48-50), then doubles back. y <= 0 keeps every square root real.
+
+    The doubling step is derived from Jacobi's complete Pi_1(a) = K Z(a) and the
+    zeta addition theorem, which with rho = 1 - m y^2 gives
+
+        J(y2) = rho^2 (rho J(y) - K y) / ((1 - 2y + m y^2)(1 - 2 m y + m y^2)),
+
+    with y2 = 4 y (1 - y)(1 - m y) / rho^2, the inverse of the half-argument step.
+
+    Args:
+        y: n / m, <= 0
+        m: parameter
+        B, D: B(m) and D(m), e.g. from :func:`ellipbd`
+        n_half: number of half-argument steps: 6 reach |y| < 0.05 for |y| up to ~1e14
+            (when m >~ 1e-4)
+        n_terms: Maclaurin terms in y after halving
+
+    References:
+        Fukushima, J. Comput. Appl. Math. 253, 142 (2013)
+        Fukushima, ARITH 22 (2015), https://doi.org/10.1109/ARITH.2015.15
+    """
+    K = B + D
+    ys = [y]
+    for _ in range(n_half):
+        y = y / ((1 + jnp.sqrt(1 - y)) * (1 + jnp.sqrt(1 - m * y)))
+        ys.append(y)
+    # Maclaurin series, D_j by Fukushima's eq. 49, summed by Horner from the top
+    Dj = [D, ((1 + 2 * m) * D - B) / 3]
+    for j in range(2, n_terms):
+        Dj.append((2 * j * (1 + m) * Dj[-1] - (2 * j - 1) * m * Dj[-2]) / (2 * j + 1))
+    J = Dj[-1]
+    for d in Dj[-2::-1]:
+        J = J * y + d
+    for yh in ys[-1:0:-1]:
+        rho = 1 - m * yh**2
+        my2 = m * yh**2
+        J = rho**2 * (rho * J - K * yh) / ((1 - 2 * yh + my2) * (1 - 2 * m * yh + my2))
+    return J
