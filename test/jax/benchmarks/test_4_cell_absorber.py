@@ -35,7 +35,7 @@ def test_benchmark_4_cooling_cell_absorber(artifacts_dir):
     field = cc.cooling_cell_field()
     lih = MATERIALS["lithium_hydride_LiH"]
     absorbers = cc.cell_absorbers("lithium_hydride_LiH")
-    beam = cc.nominal_beam(jr.key(SEED), N_BEAM)
+    beam = cc.make_beam(jr.key(SEED), N_BEAM)
     zs = jnp.linspace(0.0 * u.mm, cc.CELL_LENGTH, N_Z)
     keys = jr.split(jr.key(SEED + 1), N_BEAM)
 

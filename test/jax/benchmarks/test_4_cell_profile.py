@@ -35,7 +35,7 @@ def test_benchmark_4_cell_profile(artifacts_dir):
 
     field = cc.cooling_cell_field()
     absorbers = cc.cell_absorbers()
-    beam = cc.nominal_beam(jr.key(SEED), n)
+    beam = cc.make_beam(jr.key(SEED), n)
     keys = jr.split(jr.key(SEED + 1), n)
     zs = jax.numpy.linspace(0.0, cc.CELL_LENGTH, N_Z)
 
