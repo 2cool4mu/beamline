@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Sequence
 from functools import partial
+from typing import Self
 
 import equinox as eqx
 import jax
@@ -540,7 +541,10 @@ def parse_model(model: str) -> tuple[str, tuple[int, ...]]:
 def with_model[T](field: T, model: str) -> T:
     """Set :attr:`ThickSolenoid.model` on every ThickSolenoid inside field"""
     parse_model(model)
-    is_solenoid = lambda x: isinstance(x, ThickSolenoid)
+
+    def is_solenoid(x: object) -> bool:
+        return isinstance(x, ThickSolenoid)
+
     return jax.tree.map(
         lambda x: dataclasses.replace(x, model=model) if is_solenoid(x) else x,
         field,
@@ -589,7 +593,7 @@ class TieredSolenoids(EMTensorField):
             (32, "cel2x4"),
             (256, "multipole7"),
         ),
-    ) -> TieredSolenoids:
+    ) -> Self:
         stack, zs = sorted_stack(fields, zc)
         return cls(stack=stack, zc=zs, tiers=tiers)
 

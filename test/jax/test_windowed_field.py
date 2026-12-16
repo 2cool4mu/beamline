@@ -80,8 +80,11 @@ def test_windowed_cavities_match_full_stack():
     assert jnp.abs(E0).max() > 0.0
     assert in0.any()
     assert not in0.all()
+
     # same members, different array shapes: equal up to rounding in XLA's fusion
-    close = lambda a, b: jnp.allclose(a, b, rtol=1e-12, atol=0.0)
+    def close(a, b):
+        return jnp.allclose(a, b, rtol=1e-12, atol=0.0)
+
     assert close(E0, E1)
     assert close(B0, B1)
     assert jnp.array_equal(in0, in1)
