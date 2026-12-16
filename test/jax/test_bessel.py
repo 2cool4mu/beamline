@@ -70,3 +70,32 @@ def test_jv_over_z(artifacts_dir, v: int):
     ax.legend()
     ax.set_xscale("log")
     fig.savefig(artifacts_dir / f"jv_over_z_v{v}.png")
+
+
+@pytest.mark.parametrize("v", range(-4, 6))
+def test_jv_static_order(v: int):
+    """A Python int order (static dispatch) against scipy, values and derivatives,
+    at negative x too"""
+    x = jnp.concatenate(
+        [-jnp.geomspace(1e-10, 1e3, NSAMP), jnp.geomspace(1e-10, 1e3, NSAMP)]
+    )
+    x = x.at[0].set(0.0)
+    f = partial(jbessel.jv, v)
+    assert jax.vmap(f)(x) == pytest.approx(scipy.special.jv(v, x), abs=1e-14)
+    assert jax.vmap(jax.grad(f))(x) == pytest.approx(scipy.special.jvp(v, x), abs=3e-14)
+    # second derivative: J'' = (J_{v-2} - 2 J_v + J_{v+2}) / 4
+    assert jax.vmap(jax.grad(jax.grad(f)))(x) == pytest.approx(
+        scipy.special.jvp(v, x, 2), abs=1e-13
+    )
+
+
+@pytest.mark.parametrize("f", ["j0", "j1"])
+def test_j0_j1_shortcuts(f: str):
+    """j0 and j1 agree with the traced-order jv, also in forward and reverse mode"""
+    x = jnp.linspace(-40.0, 40.0, 4001)
+    fn = getattr(jbessel, f)
+    v = int(f[1])
+    assert jax.vmap(fn)(x) == pytest.approx(scipy.special.jv(v, x), abs=1e-14)
+    _, t = jax.jvp(jax.vmap(fn), (x,), (jnp.ones_like(x),))
+    assert t == pytest.approx(scipy.special.jvp(v, x), abs=3e-14)
+    assert jax.vmap(jax.grad(fn))(x) == pytest.approx(t, abs=0, rel=0)
