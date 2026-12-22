@@ -17,7 +17,10 @@ from beamline.jax.absorber.scattering import (
     highland_scattering_sampler,  # noqa: F401
     mixture_scattering_sampler,
 )
-from beamline.jax.absorber.straggling import landau_energy_loss_sampler
+from beamline.jax.absorber.straggling import (
+    landau_energy_loss_sampler,  # noqa: F401
+    vavilov_energy_loss_sampler,
+)
 from beamline.jax.absorber.volume import (
     AbsorberCylinder,
     StackedMaterialVolume,
@@ -45,7 +48,7 @@ SOLENOID = ThickSolenoid(
 )
 
 # Swap these two lines to change straggling/scattering models
-STRAGGLING_SAMPLER = landau_energy_loss_sampler
+STRAGGLING_SAMPLER = vavilov_energy_loss_sampler  # or landau
 SCATTERING_SAMPLER = mixture_scattering_sampler  # or highland
 
 KICK = StochasticKick(
