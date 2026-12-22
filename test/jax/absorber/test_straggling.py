@@ -1,11 +1,16 @@
 """Tests for the energy-loss samplers.
 
 Covers the dummy stand-in sampler, the ported Landau value-gradient sampler
-(compared against ``scipy.stats.landau`` with a KS test) and the Landau
-importance-reweighting formula. Artifacts (figures) are written under
+(compared against ``scipy.stats.landau`` with a KS test), the Landau
+importance-reweighting formula, and the Vavilov samplers (compared against the
+numerical inversion of the characteristic function in ``beamline.numpy.vavilov``, both
+in distribution and in the gradients of expectation values). Artifacts (figures) are written under
 ``test_artifacts/``.
 """
 
+from functools import partial
+
+import equinox as eqx
 import hepunits as u
 import jax
 import jax.numpy as jnp
@@ -18,15 +23,20 @@ from scipy import stats
 
 from beamline.jax.absorber.material import MATERIALS
 from beamline.jax.absorber.straggling import (
+    _hermite_series,
     _landau_log_weight_ratio,
+    _soft_loss,
     _standard_landau,
     _straggling_to_landau,
     dummy_energy_loss_sampler,
     landau_energy_loss_sampler,
     landau_energy_loss_sampler_wg,
+    vavilov_energy_loss_sampler,
+    vavilov_energy_loss_sampler_wg,
 )
 from beamline.jax.coordinates import Cartesian3, Cartesian4
 from beamline.jax.kinematics import MuonStateDz
+from beamline.numpy.vavilov import vavilov_pdf_cdf
 
 
 def landau_energy_loss(E, E_mpv, xi):
@@ -55,8 +65,8 @@ TEST_STRAGGLING_PARAMS = MATERIALS["lithium_hydride_LiH"].interaction_params(
 )
 
 
-def mk(thickness, pz):
-    return MATERIALS["lithium_hydride_LiH"].interaction_params(
+def mk(thickness, pz, material="lithium_hydride_LiH"):
+    return MATERIALS[material].interaction_params(
         MuonStateDz.make(
             position=Cartesian4.make(),
             momentum=Cartesian3.make(z=pz),
@@ -332,3 +342,200 @@ def test_landau_reweight(artifacts_dir):
     ax.set_yscale("log")
     fig.savefig(artifacts_dir / "landau_reweight_log.png", dpi=150)
     plt.close(fig)
+
+
+def vavilov_reference(dE, params, *, n_steps=1, shulek=False):
+    """Exact (pdf, cdf) of the energy loss over ``n_steps`` identical steps"""
+    return vavilov_pdf_cdf(
+        dE,
+        xi=n_steps * float(params.xi),
+        kappa=n_steps * float(params.kappa),
+        beta2=float(params.beta) ** 2,
+        mean=n_steps * float(params.mean_energy_loss),
+        gauss_variance=n_steps * float(params.shulek_variance) if shulek else 0.0,
+    )
+
+
+def ks_distance(samples, cdf_at):
+    """Kolmogorov-Smirnov distance, with the CDF interpolated between 1000 samples"""
+    samples = np.sort(samples)
+    nodes = np.unique(np.linspace(0, samples.size - 1, 1000).astype(int))
+    empirical = (nodes + 0.5) / samples.size
+    return np.abs(cdf_at(samples[nodes]) - empirical).max()
+
+
+@pytest.mark.parametrize("beta", [0.2, 0.7, 0.95])
+@pytest.mark.parametrize(("kappa", "tol"), [(1.0, 1.5e-4), (2.0, 2e-5), (4.0, 3e-6)])
+def test_vavilov_soft_quantile(kappa, tol, beta):
+    """The Cornish-Fisher quantile function has the documented accuracy"""
+    params = eqx.tree_at(
+        lambda p: (p.xi, p.kappa, p.beta), TEST_STRAGGLING_PARAMS, (0.5, kappa, beta)
+    )
+    # A cut at the maximum energy transfer: every collision is soft
+    mean, sigma, coeffs = _soft_loss(params, params.xi / params.kappa, shulek=False)
+    z = np.linspace(-5, 5, 201)
+    value, slope = _hermite_series(coeffs, jnp.asarray(z))
+    _, cdf = vavilov_reference(np.asarray(mean + sigma * value), params)
+    np.testing.assert_allclose(cdf, stats.norm.cdf(z), atol=tol)
+    assert np.all(slope > 0)
+
+
+@pytest.mark.parametrize("shulek", [False, True])
+@pytest.mark.parametrize(
+    ("material", "thickness", "pz"),
+    [
+        ("liquid_hydrogen_H2", 1.0 * u.mm, 200.0 * u.MeV),  # kappa = 4e-4
+        ("lithium_hydride_LiH", 5.0 * u.mm, 200.0 * u.MeV),  # kappa = 0.01
+        ("lithium_hydride_LiH", 5.0 * u.cm, 100.0 * u.MeV),  # kappa = 0.7
+        ("aluminum_Al", 5.0 * u.cm, 80.0 * u.MeV),  # kappa = 5
+    ],
+)
+def test_vavilov_matches_reference(material, thickness, pz, shulek):
+    """The Vavilov sampler follows the exact distribution in every kappa regime"""
+    params = mk(thickness, pz, material)
+    keys = jr.split(jr.key(0), 200_000)
+    sampler = partial(vavilov_energy_loss_sampler, shulek=shulek)
+    dE, log_w = jax.vmap(sampler, (None, 0))(params, keys)
+    assert np.all(np.asarray(log_w) == 0.0)
+    dE = np.asarray(dE)
+
+    ks = ks_distance(dE, lambda x: vavilov_reference(x, params, shulek=shulek)[1])
+    assert ks < 1.63 / np.sqrt(dE.size)  # 1% critical value
+
+    wmax = float(params.xi / params.kappa)
+    var = float(params.xi) * wmax * (1 - float(params.beta) ** 2 / 2)
+    var += float(params.shulek_variance) if shulek else 0.0
+    mean_err = np.sqrt(var / dE.size)
+    assert dE.mean() == pytest.approx(float(params.mean_energy_loss), abs=4 * mean_err)
+
+
+def test_vavilov_steps_add_up(artifacts_dir):
+    """Many short steps have the distribution of one long step; Landau steps do not"""
+    n_steps = 20
+    params = mk(5.0 * u.mm, 200.0 * u.MeV)
+    keys = jr.split(jr.key(1), (100_000, n_steps))
+
+    def total_loss(sampler):
+        losses = jax.vmap(jax.vmap(lambda k: sampler(params, k)[0]))(keys)
+        return np.asarray(losses.sum(axis=-1))
+
+    vavilov = total_loss(vavilov_energy_loss_sampler)
+    landau = total_loss(landau_energy_loss_sampler)
+
+    def cdf_at(x):
+        # Landau samples can be absurdly large, where the CDF is 1
+        return vavilov_reference(np.minimum(x, 60.0), params, n_steps=n_steps)[1]
+
+    threshold = 1.63 / np.sqrt(len(keys))
+    assert ks_distance(vavilov, cdf_at) < threshold
+    assert ks_distance(landau, cdf_at) > 10 * threshold
+
+    grid = np.linspace(10.0, 40.0, 600)
+    pdf, _ = vavilov_reference(grid, params, n_steps=n_steps)
+    fig, ax = plt.subplots()
+    bins = np.linspace(grid[0], grid[-1], 121)
+    for samples, label in [(landau, "Landau sampler"), (vavilov, "Vavilov sampler")]:
+        # normalize to all samples, including those outside of the plot
+        density = np.histogram(samples, bins)[0] / samples.size / np.diff(bins)
+        ax.stairs(density * u.MeV, bins / u.MeV, label=label)
+    ax.plot(grid / u.MeV, pdf * u.MeV, "k--", lw=1, label="exact Vavilov, one step")
+    ax.set_yscale("log")
+    ax.set_ylim(1e-4, None)
+    ax.set_xlabel("energy loss [MeV]")
+    ax.set_ylabel("density [1/MeV]")
+    ax.set_title(f"200 MeV/c muon in LiH, {n_steps} steps of 5 mm")
+    ax.legend()
+    fig.savefig(artifacts_dir / "vavilov_steps_vs_exact.png", dpi=150)
+    plt.close(fig)
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"shulek": True}, {"soft_kappa": 1.0}], ids=str
+)
+@pytest.mark.parametrize("thickness", [5.0 * u.mm, 10.0 * u.cm])
+def test_vavilov_gradients(thickness, options):
+    """Both gradient modes agree with the derivative of exact expectation values
+
+    WG is checked with the probability to exceed a threshold, which is discontinuous
+    in the energy loss (and has no pathwise gradient). SG is checked with a smooth
+    version of it.
+    """
+    pz = 200.0 * u.MeV
+    x0 = jnp.array([thickness, pz])
+    params0 = mk(*x0)
+    shulek = options.get("shulek", False)
+    edge = float(params0.mean_energy_loss)
+    width = 2 * float(params0.xi)
+
+    def smooth(dE):
+        return 0.5 * (1 + jnp.tanh((dE - edge) / width))
+
+    keys = jr.split(jr.key(2), 200_000)
+    dE, dE_grad = jax.vmap(
+        jax.value_and_grad(
+            lambda x, k: vavilov_energy_loss_sampler(mk(*x), k, **options)[0]
+        ),
+        (None, 0),
+    )(x0, keys)
+    dE_wg, log_w = jax.vmap(
+        lambda k: vavilov_energy_loss_sampler_wg(params0, k, **options)
+    )(keys)
+    np.testing.assert_allclose(dE_wg, dE, rtol=1e-12)
+    assert np.all(np.asarray(log_w) == 0.0)
+    score = jax.vmap(
+        jax.grad(lambda x, k: vavilov_energy_loss_sampler_wg(mk(*x), k, **options)[1]),
+        (None, 0),
+    )(x0, keys)
+
+    # Exact derivatives, from finite differences of the reference distribution
+    grid = np.linspace(edge - 40 * width, edge + 40 * width, 2001)
+    for i, h in enumerate([1e-3 * thickness, 1e-3 * pz]):
+        step = np.eye(2)[i] * h
+        (pdf_p, cdf_p), (pdf_m, cdf_m) = (
+            vavilov_reference(
+                np.append(grid, edge), mk(*(np.asarray(x0) + s)), shulek=shulek
+            )
+            for s in (step, -step)
+        )
+        exact_wg = -(cdf_p[-1] - cdf_m[-1]) / (2 * h)
+        integrand = np.asarray(smooth(grid)) * (pdf_p - pdf_m)[:-1] / (2 * h)
+        # everything beyond the grid has smooth(dE) = 1
+        above = -(cdf_p[-2] - cdf_m[-2]) / (2 * h)
+        exact_sg = np.trapezoid(integrand, grid) + above
+
+        # Subtracting the mean (a baseline) does not change the expectation value
+        hit = np.asarray(dE) > edge
+        wg = (hit - hit.mean()) * np.asarray(score[:, i])
+        sg = np.asarray(jax.vmap(jax.grad(smooth))(dE) * dE_grad[:, i])
+        for est, exact in ((wg, exact_wg), (sg, exact_sg)):
+            err = est.std() / np.sqrt(est.size)
+            assert err < 0.05 * abs(exact)  # i.e. this is a meaningful test
+            assert est.mean() == pytest.approx(exact, abs=4 * err)
+
+
+@pytest.mark.parametrize("sampler_index", [0, 1])
+@pytest.mark.parametrize("beta", [1e-2, 0.5, 1 - 1e-9])
+@pytest.mark.parametrize("kappa", [1e-15, 1e-6, 1e-2, 1.0, 1e4])
+def test_vavilov_extreme_parameters(kappa, beta, sampler_index):
+    """Values and gradients are finite far outside of the usual parameters
+
+    The slivers of a step at a boundary crossing have kappa ~ 1e-15.
+    """
+    params = eqx.tree_at(
+        lambda p: (p.kappa, p.beta),
+        TEST_STRAGGLING_PARAMS,
+        (jnp.array(kappa), jnp.array(beta)),
+    )
+    sampler = [vavilov_energy_loss_sampler, vavilov_energy_loss_sampler_wg][
+        sampler_index
+    ]
+    keys = jr.split(jr.key(3), 10_000)
+    val, grad = jax.vmap(
+        jax.value_and_grad(
+            lambda p, k: sampler(p, k, shulek=True)[sampler_index], allow_int=True
+        ),
+        (None, 0),
+    )(params, keys)
+    assert np.all(np.isfinite(val))
+    for g in (grad.xi, grad.kappa, grad.beta, grad.mean_energy_loss):
+        assert np.all(np.isfinite(g))

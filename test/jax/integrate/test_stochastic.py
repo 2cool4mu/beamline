@@ -5,6 +5,8 @@ Covers an end-to-end ensemble propagation through an absorber, the value-gradien
 estimator. Artifacts (figures, CSV) are written under ``test_artifacts/``.
 """
 
+from functools import partial
+
 import hepunits as u
 import jax
 import jax.numpy as jnp
@@ -19,6 +21,8 @@ from beamline.jax.absorber.straggling import (
     dummy_energy_loss_sampler,
     landau_energy_loss_sampler,
     landau_energy_loss_sampler_wg,
+    vavilov_energy_loss_sampler,
+    vavilov_energy_loss_sampler_wg,
 )
 from beamline.jax.absorber.volume import AbsorberCylinder
 from beamline.jax.coordinates import Cartesian3, Cartesian4
@@ -248,6 +252,63 @@ def test_stochastic_weight_plumbing():
     value_wg = float(_weighted_mean_final_energy(pz0, landau_energy_loss_sampler_wg))
     value_sg = float(_weighted_mean_final_energy(pz0, landau_energy_loss_sampler))
     assert value_wg == pytest.approx(value_sg, rel=1e-9)
+
+
+def test_vavilov_propagation():
+    """Vavilov straggling through the solver: distribution and both gradient modes
+
+    Its energy loss is bounded, so (unlike with the Landau WG sampler) the gradient of
+    the weights is well behaved in full propagation.
+    """
+    pz0 = 200.0 * u.MeV
+    n = 1024
+    absorber = make_absorber()
+    start = make_muon(pz0)
+    params = absorber.interaction_params(start, ABSORBER_LENGTH)
+    energy_expected = float(start.kin.t.ct - params.mean_energy_loss)
+
+    def run(sampler):
+        """Contribution of each particle to d<E>/dpz, and the final states"""
+
+        def surrogate(pz, key):
+            ys, stats = stochastic_solve(
+                _free_field(),
+                absorber,
+                make_muon(pz),
+                _save_grid(),
+                key,
+                kick=StochasticKick(straggling=energy_loss_kick(sampler)),
+            )
+            energy, log_w = ys.kin.t.ct[-1], ys.log_weight[-1]
+            # the constant baseline reduces the variance and does not cause a bias
+            weighted = jax.lax.stop_gradient(energy - energy_expected) * log_w
+            return energy + weighted, (energy, log_w, stats["num_unfinished_intervals"])
+
+        grad = jax.jit(jax.vmap(jax.grad(surrogate, has_aux=True), (None, 0)))
+        return jax.tree.map(np.asarray, grad(pz0, jr.split(jr.key(3), n)))
+
+    # A small soft_kappa reduces the variance of the weight gradient
+    grad, (energy, log_w, unfinished) = run(
+        partial(vavilov_energy_loss_sampler, soft_kappa=1.0)
+    )
+    assert np.all(unfinished == 0)
+    assert np.all(log_w == 0.0)
+
+    # The mean loss is that of a slab with a constant dE/dx, up to the (small) increase
+    # of dE/dx as the muon slows down; and nobody loses an absurd amount of energy
+    loss = float(start.kin.t.ct) - energy
+    assert loss.mean() == pytest.approx(float(params.mean_energy_loss), rel=0.05)
+    assert loss.max() < float(params.mean_energy_loss + 3 * params.xi / params.kappa)
+
+    grad_wg, (energy_wg, log_w, _) = run(
+        partial(vavilov_energy_loss_sampler_wg, soft_kappa=1.0)
+    )
+    np.testing.assert_allclose(energy_wg, energy, rtol=1e-9)
+    np.testing.assert_allclose(log_w, 0.0, atol=1e-9)
+    diff = grad_wg - grad
+    err = diff.std() / np.sqrt(n)
+    assert err < 0.02 * abs(grad.mean())  # i.e. this is a meaningful test
+    assert diff.mean() == pytest.approx(0.0, abs=4 * err)
 
 
 def test_max_substeps_exhausted():
