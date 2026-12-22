@@ -22,7 +22,10 @@ import pytest
 from matplotlib import pyplot as plt
 
 from beamline.jax.absorber.material import MATERIALS
-from beamline.jax.absorber.straggling import landau_energy_loss_sampler
+from beamline.jax.absorber.straggling import (
+    landau_energy_loss_sampler,
+    vavilov_energy_loss_sampler_wg,
+)
 from beamline.jax.absorber.volume import AbsorberCylinder, TransformMaterialVolume
 from beamline.jax.coordinates import Cartesian3, Cartesian4, Transform
 from beamline.jax.emfield import SimpleEMField
@@ -206,3 +209,34 @@ def test_tilted_absorber_gradient(phi0_deg, forward_mode, artifacts_dir):
         dpi=150,
     )
     plt.close(fig)
+
+
+def test_weight_gradient_position_invariant():
+    """Moving the absorber along the beam must not change the weight of any muon
+
+    The steps that cross the faces are very thin, and the derivative of their
+    log-weight is ~ 1/thickness. With crossing steps of ~1e-13 mm, rounding errors in
+    the derivative of the thickness reached a few percent of the gradient with respect
+    to the length (here at most 1e-7).
+    """
+
+    def log_weight(z_translation, length, key):
+        ys, _ = stochastic_solve(
+            _free_field(),
+            _make_scene(jnp.deg2rad(44.0), z_translation, length),
+            _make_start(),
+            _save_grid(),
+            key,
+            kick=StochasticKick(
+                straggling=energy_loss_kick(vavilov_energy_loss_sampler_wg)
+            ),
+        )
+        return ys.log_weight[-1]
+
+    grad = jax.jit(
+        jax.vmap(jax.grad(log_weight, argnums=(0, 1)), in_axes=(None, None, 0))
+    )
+    dlogw_dz, dlogw_dlength = grad(
+        jnp.array(0.0), DEFAULT_ABSORBER_LENGTH, jr.split(jr.key(2), N_BATCH)
+    )
+    assert jnp.abs(dlogw_dz).max() < 1e-3 * jnp.abs(dlogw_dlength).max()

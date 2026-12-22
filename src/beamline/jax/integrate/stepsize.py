@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import Any
 
 import equinox as eqx
+import hepunits as u
 import jax
 import jax.numpy as jnp
 from diffrax import AbstractStepSizeController, AbstractTerm
@@ -45,12 +46,22 @@ class BoundaryAwareStepSizeController[ControllerState, DT0: SFloat, Y: ParticleS
             boundary up to -crossing_eps, and then the next step will be
             2*crossing_eps. Defaults to 10x the precision of the time step
             if not specified.
+        crossing_eps_min: A lower limit on the crossing step size, in the units
+            of the independent variable. Without it, the size of a crossing step
+            depends on where the coordinate origin is. In material, a crossing
+            step is also a (very thin) stochastic step, whose log-weight has a
+            derivative ~ 1/thickness: rounding errors in the derivative of the
+            thickness then become noise in the gradient. It should not be much
+            larger either: a step across a field discontinuity has an error
+            proportional to its size, and if that exceeds the tolerance of
+            ``controller``, the step is rejected forever.
     """
 
     controller: AbstractStepSizeController[ControllerState, DT0]
     sdf: Callable[[Y], SFloat]
     max_step: SFloat
     crossing_eps: SFloat | None
+    crossing_eps_min: SFloat
     debug: bool
 
     def __init__(
@@ -60,12 +71,14 @@ class BoundaryAwareStepSizeController[ControllerState, DT0: SFloat, Y: ParticleS
         max_step: SFloat,
         *,
         crossing_eps: SFloat | None = None,
+        crossing_eps_min: SFloat = 1e-6 * u.mm,
         debug: bool = False,
     ):
         self.controller = controller
         self.sdf = sdf
         self.max_step = max_step
         self.crossing_eps = crossing_eps
+        self.crossing_eps_min = crossing_eps_min
         self.debug = debug
 
     def wrap(self, direction: SInt):
@@ -85,9 +98,8 @@ class BoundaryAwareStepSizeController[ControllerState, DT0: SFloat, Y: ParticleS
 
     def _crossing_eps(self, val) -> SFloat:
         """Return the effective crossing epsilon for the given value"""
-        if self.crossing_eps is None:
-            return (10 * eps_of(val)) * jnp.abs(val)
-        return self.crossing_eps * jnp.abs(val)
+        rel = 10 * eps_of(val) if self.crossing_eps is None else self.crossing_eps
+        return jnp.maximum(rel * jnp.abs(val), self.crossing_eps_min)
 
     def _softclip_sdf(self, sdf: SFloat) -> SFloat:
         """Clip large distances
