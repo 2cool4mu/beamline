@@ -19,6 +19,7 @@ import equinox as eqx
 import hepunits as u
 import jax
 import jax.numpy as jnp
+from jax import lax
 
 from beamline.jax.absorber.material import InteractionParams, Material
 from beamline.jax.coordinates import Cartesian3, Tangent, Transform
@@ -40,14 +41,19 @@ class MaterialVolume(Volume):
     """
 
     @abstractmethod
-    def characteristic_length(self) -> SFloat:
-        """Maximum thickness of a single stochastic segment [mm]
+    def characteristic_length(self, state: ParticleState) -> SFloat:
+        """Maximum thickness of a single stochastic segment for ``state`` [mm]
 
         Used by the stepper to subdivide a traversal as
         ``min(characteristic_length, distance_to_boundary)``. It keeps the
         per-step ``dE/dx`` roughly constant and the straggling distribution
         well-approximated, and it controls how finely the straggling
-        distribution is built up by repeated kicks.
+        distribution is built up by repeated kicks. A slow particle, whose
+        ``dE/dx`` changes quickly, needs shorter segments, so this depends on
+        the state. The dependence must be hidden from autodiff
+        (``lax.stop_gradient``): the choice of segments is not physics.
+
+        Like ``interaction_params``, only meaningful for a state in the material.
         """
 
     @abstractmethod
@@ -86,8 +92,11 @@ class TransformMaterialVolume(MaterialVolume):
     material: MaterialVolume
     """Inner material volume defined in its own local coordinates"""
 
-    def characteristic_length(self) -> SFloat:
-        return self.material.characteristic_length()
+    def characteristic_length(self, state: ParticleState) -> SFloat:
+        local_state = eqx.tree_at(
+            lambda x: x.kin, state, self.transform.tangent_to_local(state.kin)
+        )
+        return self.material.characteristic_length(local_state)
 
     def interaction_params(
         self, state: ParticleState, thickness: SFloat
@@ -132,9 +141,22 @@ class AbsorberCylinder(MaterialVolume, CylinderVolume):
 
     See ``Material.stopping_momentum``.
     """
+    range_fraction: SFloat = 0.1
+    """Upper limit on a segment, as a fraction of the particle's CSDA range
 
-    def characteristic_length(self) -> SFloat:
-        return self.char_length
+    It takes over from ``char_length`` where the particle slows down quickly, near
+    the end of its range. ``min_range`` bounds the number of segments this adds.
+    """
+
+    def characteristic_length(self, state: ParticleState) -> SFloat:
+        pmag = lax.stop_gradient(abs(state.kin.t.to_cartesian3()))
+        # a step size does not need an accurate integral
+        csda_range = self.material.csda_range(
+            pmag, state.mass, jnp.abs(state.charge), order=16
+        )
+        # (below min_range the particle is stopped)
+        range_limit = self.range_fraction * jnp.maximum(csda_range, self.min_range)
+        return jnp.minimum(self.char_length, range_limit)
 
     def interaction_params(
         self, state: ParticleState, thickness: SFloat
@@ -159,8 +181,11 @@ class SumMaterialVolume(MaterialVolume):
 
     components: list[MaterialVolume]
 
-    def characteristic_length(self) -> SFloat:
-        return jnp.min(jnp.array([c.characteristic_length() for c in self.components]))
+    def characteristic_length(self, state: ParticleState) -> SFloat:
+        point = state.kin.p.to_cartesian3()
+        inside = jnp.array([c.contains(point) for c in self.components])
+        lengths = jnp.array([c.characteristic_length(state) for c in self.components])
+        return lengths[jnp.argmax(inside)]
 
     def contains(self, point: Cartesian3) -> SBool:
         return jnp.any(jnp.array([c.contains(point) for c in self.components]))
@@ -211,11 +236,9 @@ class StackedMaterialVolume(MaterialVolume):
     def _inside(self, point: Cartesian3):
         return eqx.filter_vmap(lambda v: v.contains(point))(self.volumes)
 
-    def characteristic_length(self) -> SFloat:
-        lengths = eqx.filter_vmap(lambda v: jnp.asarray(v.characteristic_length()))(
-            self.volumes
-        )
-        return jnp.min(lengths)
+    def characteristic_length(self, state: ParticleState) -> SFloat:
+        inside = self._inside(state.kin.p.to_cartesian3())
+        return self._member(jnp.argmax(inside)).characteristic_length(state)
 
     def contains(self, point: Cartesian3) -> SBool:
         return jnp.any(self._inside(point))

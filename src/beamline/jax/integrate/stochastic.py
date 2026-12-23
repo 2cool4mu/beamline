@@ -363,7 +363,6 @@ def stochastic_solve[T: ParticleState](
     solver = Dopri5(scan_kind="lax" if forward_mode else None)
     error_order = solver.error_order(term)
     initial_step, max_step = 1.0 * u.mm, 1.0 * u.m
-    char_len = material.characteristic_length()
 
     controller = BoundaryAwareStepSizeController(
         PIDController(rtol=rtol, atol=atol, factormax=2.0),
@@ -447,6 +446,7 @@ def stochastic_solve[T: ParticleState](
         # Clamp the step to the interval end and (inside material) the
         # characteristic segment length.
         tnext_eff = jnp.minimum(tnext, bound)
+        char_len = material.characteristic_length(y.regularized())
         tnext_eff = jnp.where(
             in_material(y), jnp.minimum(tnext_eff, tprev + char_len), tnext_eff
         )
@@ -500,7 +500,17 @@ def stochastic_solve[T: ParticleState](
         y_inside = jax.tree.map(lambda a, b: jnp.where(sdf1 < 0.0, a, b), y_kept, y)
         y_reg = y_kept.regularized()
         with jax.named_scope(profiling.INTERACTION_PARAMS):
-            params = material.interaction_params(y_inside.regularized(), thickness)
+            y_inside_reg = y_inside.regularized()
+            params = material.interaction_params(y_inside_reg, thickness)
+            # Evaluate them at the energy in the middle of the segment, where
+            # the error of the mean energy loss is second order in the thickness.
+            # In a segment longer than the range, that is half the kinetic energy:
+            # at rest the parameters are not valid, and the particle would not stop.
+            kinetic_energy = y_inside_reg.kin.t.ct - y_inside_reg.mass
+            y_middle = apply_energy_loss(
+                y_inside_reg, 0.5 * jnp.minimum(params.mean_energy_loss, kinetic_energy)
+            )
+            params = material.interaction_params(y_middle, thickness)
 
         y_new = y_kept
         if kick is not None:
