@@ -64,6 +64,40 @@ def vavilov_pdf_cdf(
         _log_char_func(t, kappa, beta2) - 0.5 * (gauss_variance / wmax**2) * t**2
     )
 
+    pdf, cdf = _invert_char_func(x, t, phi)
+    return pdf.reshape(dE.shape) / wmax, cdf.reshape(dE.shape)
+
+
+def vavilov_sum_cdf(x, *, scale, kappa, beta2):
+    """Cumulative probability of a sum of independent Vavilov variables
+
+    The variable is ``sum_i scale_i (dE_i - mean_i) / Wmax_i``. With ``scale = Wmax``
+    it is the fluctuation of the total energy loss in several layers.
+
+    Args:
+        x: Value of the sum (1D array), in the units of ``scale``
+        scale: Scale of each term (1D array)
+        kappa: xi / Wmax of each term (1D array)
+        beta2: Particle velocity squared for each term (1D array)
+    """
+    x = np.asarray(x, dtype=float)
+    scale, kappa, beta2 = np.broadcast_arrays(scale, kappa, beta2)
+    std = np.sqrt(np.sum(scale**2 * kappa * (1 - beta2 / 2)))
+    # The sum is periodic in x: the period must hold both x and the distribution
+    period = 2 * (np.ptp(np.append(x, 0.0)) + 14 * std + 3 * scale.max())
+    dt = 2 * np.pi / period
+    # see vavilov_pdf_cdf
+    t_max = 36.0 / (np.pi / 2 * np.sum(kappa) * scale.min()) + 40.0 / std
+    t = (np.arange(int(t_max / dt) + 1) + 0.5) * dt
+    log_phi = sum(
+        _log_char_func(s * t, k, b) for s, k, b in zip(scale, kappa, beta2, strict=True)
+    )
+    return _invert_char_func(x, t, np.exp(log_phi))[1]
+
+
+def _invert_char_func(x, t, phi):
+    """Density and cumulative probability at x from phi at t = (n + 1/2) dt"""
+    dt = 2 * t[0]
     pdf, cdf = np.zeros_like(x), np.full_like(x, 0.5)
     chunk = max(1, _MAX_ELEMENTS // max(1, x.size))
     for i in range(0, t.size, chunk):
@@ -71,4 +105,4 @@ def vavilov_pdf_cdf(
         terms = np.exp(-1j * np.outer(x, tc)) * phi[i : i + chunk]
         pdf += terms.real.sum(axis=1) * dt / np.pi
         cdf -= (terms / tc).imag.sum(axis=1) * dt / np.pi
-    return pdf.reshape(dE.shape) / wmax, cdf.reshape(dE.shape)
+    return pdf, cdf

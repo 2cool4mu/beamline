@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from scipy import stats
 
-from beamline.numpy.vavilov import vavilov_pdf_cdf
+from beamline.numpy.vavilov import vavilov_pdf_cdf, vavilov_sum_cdf
 
 
 @pytest.mark.parametrize("gauss_variance", [0.0, 0.05])
@@ -47,3 +47,23 @@ def test_vavilov_limits():
     dE = np.linspace(-4, 4, 50) * sigma
     _, cdf = vavilov_pdf_cdf(dE, xi=xi, kappa=kappa, beta2=beta2, mean=0.0)
     np.testing.assert_allclose(cdf, stats.norm.cdf(dE, scale=sigma), atol=1e-2)
+
+
+def test_vavilov_sum():
+    """Layers of any thickness add up to one distribution, and scales are applied"""
+    wmax, beta2 = 2.0, 0.7
+    kappa = np.array([0.01, 0.04, 0.25])
+    x = np.linspace(-2.0, 5.0, 200)
+    _, one_layer = vavilov_pdf_cdf(
+        x, xi=wmax * kappa.sum(), kappa=kappa.sum(), beta2=beta2, mean=0.0
+    )
+    layers = vavilov_sum_cdf(x, scale=wmax, kappa=kappa, beta2=beta2)
+    np.testing.assert_allclose(layers, one_layer, atol=1e-8)
+
+    # different scales: compare the moments of the collision spectrum
+    scale, beta2 = np.array([1.0, 2.0, 0.5]), np.array([0.2, 0.5, 0.9])
+    x = np.linspace(-15.0, 25.0, 20001)
+    pdf = np.gradient(vavilov_sum_cdf(x, scale=scale, kappa=kappa, beta2=beta2), x)
+    variance = np.sum(scale**2 * kappa * (1 - beta2 / 2))
+    assert np.trapezoid(pdf * x, x) == pytest.approx(0.0, abs=1e-4)
+    assert np.trapezoid(pdf * x**2, x) == pytest.approx(variance, rel=1e-3)
