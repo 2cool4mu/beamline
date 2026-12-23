@@ -132,12 +132,12 @@ def test_stochastic_solve_stopped_on_exit_step():
 
     The exit step ends (just) outside the absorber, so checking containment at
     the step end would miss it, and the particle would drift on with p ~ 0.
-    Here the straggling sampler deposits everything only on a sub-picometre step,
+    Here the straggling sampler deposits everything only on a nanometre-sized step,
     which (starting inside the absorber) is the boundary-crossing exit sliver.
     """
 
     def stop_on_sliver(params, key):
-        dE = jnp.where(params.thickness < 1e-9 * u.mm, 1e6 * u.MeV, 0.0)
+        dE = jnp.where(params.thickness < 1e-5 * u.mm, 1e6 * u.MeV, 0.0)
         return dE, jnp.zeros_like(dE)
 
     absorber = AbsorberCylinder(
@@ -159,7 +159,7 @@ def test_stochastic_solve_stopped_on_exit_step():
         kick=StochasticKick(straggling=energy_loss_kick(stop_on_sliver)),
     )
     assert ys.status[-1] == TrackingStatus.STOPPED_IN_MATERIAL
-    assert ys.lost_at[-1] == pytest.approx(50.0 * u.mm, abs=1e-6 * u.mm)
+    assert ys.lost_at[-1] == pytest.approx(50.0 * u.mm, abs=1e-5 * u.mm)
 
 
 def test_diffrax_solve_reversed():

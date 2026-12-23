@@ -75,7 +75,8 @@ class InteractionParams(eqx.Module):
     As kappa goes to zero, the Landau distribution becomes valid. As kapppa goes to inf,
     the Gaussian distribution becomes valid.
 
-    Some references for convolution approach to sampling vavilov dist:
+    ``absorber.straggling.vavilov_energy_loss_sampler`` is valid for any kappa.
+    Other approaches to the Vavilov distribution:
     Convolution approach https://doi.org/10.1016/S0168-583X(98)00803-9
     Direct Rotondi:1990bzg
     """
@@ -83,6 +84,10 @@ class InteractionParams(eqx.Module):
     """Mean energy loss (Bethe-Bloch formula)"""
     mode_energy_loss: SFloat
     """Most probable energy loss"""
+    shulek_variance: SFloat
+    """Energy-loss variance [MeV^2] from distant collisions with bound electrons,
+    in addition to that of the Landau/Vavilov (free electron) model. See
+    ``Material.shulek_variance``."""
     theta0: SFloat
     """RMS projected (plane) scattering angle [rad] (Highland, PDG 34.16)"""
     thickness: SFloat
@@ -340,6 +345,35 @@ class Material:
         """
         return _stopping_momentum(self, min_range, mass, charge)
 
+    def shulek_variance(self, xi: SFloat, beta: SFloat) -> SFloat:
+        r"""Energy-loss variance [MeV^2] from the binding of the electrons
+
+        The correction of Shulek et al., Sov. J. Nucl. Phys. 4 (1967) 400: the
+        straggling function is convolved with a Gaussian of variance
+
+        $$ \frac{8}{3} \xi \sum_i f_i I_i \ln \frac{2 m_e c^2 \beta^2}{I_i} $$
+
+        over atomic shells with electron fraction $f_i$ and ionization energy
+        $I_i$. This is the leading binding correction to the second moment of the
+        collision spectrum in Bethe theory, where $\sum_i f_i I_i$ stands for the
+        mean kinetic energy of the atomic electrons.
+
+        We have no shell data, so a single shell at the mean excitation energy is
+        used, which is a rough estimate. The mean kinetic energy (equal to the total
+        binding energy per electron, by the virial theorem) is 0.7, 1.5 and 3 times
+        the mean excitation energy in hydrogen, lithium hydride and aluminum: with
+        tightly bound inner shells, the correction is underestimated.
+
+        Args:
+            xi: Landau's xi for the segment [MeV]
+            beta: Incident particle velocity v/c
+        """
+        log_term = jnp.log(
+            2 * ELECTRON_MASS * u.c_light_sq * beta**2 / self.mean_excitation
+        )
+        # no distant collisions once the particle is slower than the electrons
+        return 8 / 3 * xi * self.mean_excitation * jnp.maximum(log_term, 0.0)
+
     def interaction_params(
         self,
         particle: IncidentParticle,
@@ -379,6 +413,7 @@ class Material:
             kappa=kappa,
             mean_energy_loss=mean_energy_loss,
             mode_energy_loss=mode_energy_loss,
+            shulek_variance=self.shulek_variance(xi, beta),
             theta0=theta0,
             thickness=thickness,
             radiation_lengths=x_over_X0,

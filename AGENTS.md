@@ -49,6 +49,8 @@ Everything is built on **`equinox.Module`** (immutable JAX PyTrees). The core ab
 
 - **Integration** (`jax/integrate/`): `propagate.py` glues the above to **diffrax**. `particle_interaction` is the ODE RHS (Lorentz force, respecting `state.scale()`); `diffrax_solve` is an *example* solver (Dopri5 + forward-mode AD adjoint) — expect to write your own per use case. `stepsize.py`'s `BoundaryAwareStepSizeController` wraps a diffrax controller (e.g. `PIDController`) and uses a signed-distance function (from `Volume.signed_distance`) to avoid stepping across field/material boundaries where the RHS is discontinuous.
 
+- **Material interaction** (`jax/absorber/`, `jax/integrate/stochastic.py`): a `MaterialVolume` extends `Volume` with `interaction_params(state, thickness)` and `characteristic_length(state)`, the longest allowed step in material (for `AbsorberCylinder`, the smaller of `char_length` and `range_fraction` of the CSDA range left). `stochastic_solve` applies a `StochasticKick` (straggling + scattering) after each step in material. Use `vavilov_energy_loss_sampler` for straggling, or its `_wg` variant if what follows is discontinuous in the energy loss; the Landau samplers have an unphysical tail that shorter steps do not remove. `beamline.numpy.vavilov` has the reference distribution.
+
 The data-flow loop is: a `Volume`/`EMTensorField` defines where fields/material exist and how far the nearest boundary is → a `ParticleState` carries the kinematics and chooses the independent variable → diffrax integrates `particle_interaction` with boundary-aware stepping → gradients flow through the whole thing because every piece is an equinox PyTree of JAX arrays.
 
 ## Conventions

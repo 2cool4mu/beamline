@@ -34,6 +34,7 @@ from beamline.jax.coordinates import Cartesian3, Cartesian4
 from beamline.jax.emfield import SimpleEMField
 from beamline.jax.integrate.stochastic import (
     StochasticKick,
+    apply_energy_loss,
     energy_loss_kick,
     scattering_kick,
     stochastic_solve,
@@ -107,6 +108,9 @@ def simulation():
     absorber = make_absorber()
     start = make_muon()
     params = absorber.interaction_params(start, LENGTH)
+    # dE/dx rises along the absorber: predict from the energy in the middle
+    middle = apply_energy_loss(start, 0.5 * params.mean_energy_loss)
+    params = absorber.interaction_params(middle, LENGTH)
 
     ys = run_beam(absorber, start)
     energy_in = float(start.kin.t.ct)

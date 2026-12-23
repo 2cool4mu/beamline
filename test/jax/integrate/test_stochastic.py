@@ -5,6 +5,9 @@ Covers an end-to-end ensemble propagation through an absorber, the value-gradien
 estimator. Artifacts (figures, CSV) are written under ``test_artifacts/``.
 """
 
+from functools import partial
+
+import equinox as eqx
 import hepunits as u
 import jax
 import jax.numpy as jnp
@@ -19,6 +22,8 @@ from beamline.jax.absorber.straggling import (
     dummy_energy_loss_sampler,
     landau_energy_loss_sampler,
     landau_energy_loss_sampler_wg,
+    vavilov_energy_loss_sampler,
+    vavilov_energy_loss_sampler_wg,
 )
 from beamline.jax.absorber.volume import AbsorberCylinder
 from beamline.jax.coordinates import Cartesian3, Cartesian4
@@ -28,7 +33,7 @@ from beamline.jax.integrate.stochastic import (
     energy_loss_kick,
     stochastic_solve,
 )
-from beamline.jax.kinematics import MuonStateDz
+from beamline.jax.kinematics import MuonStateDz, TrackingStatus
 
 ABSORBER_RADIUS = 100.0 * u.mm
 ABSORBER_LENGTH = 100.0 * u.mm
@@ -135,7 +140,7 @@ def test_stochastic_propagation(artifacts_dir):
 
 def _mean_final_energy(forward_mode, pz):
     field = _free_field()
-    absorber = make_absorber()
+    absorber = eqx.tree_at(lambda a: a.range_fraction, make_absorber(), jnp.inf)
     zs = _save_grid()
     start = make_muon(pz)
     ys = jax.vmap(
@@ -162,7 +167,8 @@ def test_stochastic_gradient(forward_mode):
     optimization; forward-mode is exercised too since the reparameterized sampler
     supports both. Both are checked against a central finite difference (the
     pathwise sampler makes a common-random-number finite difference exact to
-    tolerance).
+    tolerance). The segments have a fixed length here, see
+    ``test_gradient_with_range_limit``.
     """
     pz0 = 200.0 * u.MeV
     if forward_mode:
@@ -181,6 +187,45 @@ def test_stochastic_gradient(forward_mode):
         / (2 * h)
     )
     assert grad == pytest.approx(fd, rel=1e-3)
+
+
+def test_gradient_with_range_limit():
+    """The gradient is right on average when the segments depend on the energy
+
+    Near the end of the range, a change of the initial momentum also moves the ends of
+    the segments. That is not part of the gradient, so it differs from the finite
+    difference for a single muon, but not in the mean: the distribution does not depend
+    on the segments. (Including it gives the same mean, with six times the noise.)
+    """
+    absorber = make_absorber()
+    pz0, h = 115.0 * u.MeV, 0.5 * u.MeV
+    kick = StochasticKick(straggling=energy_loss_kick(vavilov_energy_loss_sampler))
+
+    def final_energy(pz, key):
+        ys, _ = stochastic_solve(
+            _free_field(),
+            absorber,
+            make_muon(pz),
+            jnp.array([-200.0, 200.0]) * u.mm,
+            key,
+            kick=kick,
+            forward_mode=True,
+        )
+        return ys.kin.t.ct[-1]
+
+    @jax.jit
+    @jax.vmap
+    def run(key):
+        _, grad = jax.jvp(lambda pz: final_energy(pz, key), (pz0,), (1.0,))
+        fd = (final_energy(pz0 + h, key) - final_energy(pz0 - h, key)) / (2 * h)
+        return grad, fd
+
+    n = 5_000
+    grad, fd = (np.asarray(a) for a in run(jr.split(jr.key(1), n)))
+    assert np.mean(np.abs(grad - fd) > 1e-3) > 0.5  # the limit is active
+    error = np.std(grad - fd) / np.sqrt(n)
+    assert error < 2e-3
+    assert grad.mean() == pytest.approx(fd.mean(), abs=4 * error)
 
 
 def _weighted_mean_final_energy(pz, sampler, n=256):
@@ -248,6 +293,63 @@ def test_stochastic_weight_plumbing():
     value_wg = float(_weighted_mean_final_energy(pz0, landau_energy_loss_sampler_wg))
     value_sg = float(_weighted_mean_final_energy(pz0, landau_energy_loss_sampler))
     assert value_wg == pytest.approx(value_sg, rel=1e-9)
+
+
+def test_vavilov_propagation():
+    """Vavilov straggling through the solver: distribution and both gradient modes
+
+    Its energy loss is bounded, so (unlike with the Landau WG sampler) the gradient of
+    the weights is well behaved in full propagation.
+    """
+    pz0 = 200.0 * u.MeV
+    n = 1024
+    absorber = make_absorber()
+    start = make_muon(pz0)
+    params = absorber.interaction_params(start, ABSORBER_LENGTH)
+    energy_expected = float(start.kin.t.ct - params.mean_energy_loss)
+
+    def run(sampler):
+        """Contribution of each particle to d<E>/dpz, and the final states"""
+
+        def surrogate(pz, key):
+            ys, stats = stochastic_solve(
+                _free_field(),
+                absorber,
+                make_muon(pz),
+                _save_grid(),
+                key,
+                kick=StochasticKick(straggling=energy_loss_kick(sampler)),
+            )
+            energy, log_w = ys.kin.t.ct[-1], ys.log_weight[-1]
+            # the constant baseline reduces the variance and does not cause a bias
+            weighted = jax.lax.stop_gradient(energy - energy_expected) * log_w
+            return energy + weighted, (energy, log_w, stats["num_unfinished_intervals"])
+
+        grad = jax.jit(jax.vmap(jax.grad(surrogate, has_aux=True), (None, 0)))
+        return jax.tree.map(np.asarray, grad(pz0, jr.split(jr.key(3), n)))
+
+    # A small soft_kappa reduces the variance of the weight gradient
+    grad, (energy, log_w, unfinished) = run(
+        partial(vavilov_energy_loss_sampler, soft_kappa=1.0)
+    )
+    assert np.all(unfinished == 0)
+    assert np.all(log_w == 0.0)
+
+    # The mean loss is that of a slab with a constant dE/dx, up to the (small) increase
+    # of dE/dx as the muon slows down; and nobody loses an absurd amount of energy
+    loss = float(start.kin.t.ct) - energy
+    assert loss.mean() == pytest.approx(float(params.mean_energy_loss), rel=0.05)
+    assert loss.max() < float(params.mean_energy_loss + 3 * params.xi / params.kappa)
+
+    grad_wg, (energy_wg, log_w, _) = run(
+        partial(vavilov_energy_loss_sampler_wg, soft_kappa=1.0)
+    )
+    np.testing.assert_allclose(energy_wg, energy, rtol=1e-9)
+    np.testing.assert_allclose(log_w, 0.0, atol=1e-9)
+    diff = grad_wg - grad
+    err = diff.std() / np.sqrt(n)
+    assert err < 0.02 * abs(grad.mean())  # i.e. this is a meaningful test
+    assert diff.mean() == pytest.approx(0.0, abs=4 * err)
 
 
 def test_max_substeps_exhausted():
@@ -335,6 +437,66 @@ def test_record_steps():
     g0 = jax.grad(final_energy)(200.0 * u.MeV, 0)
     g1 = jax.grad(final_energy)(200.0 * u.MeV, 64)
     assert float(g1) == pytest.approx(float(g0), rel=1e-12)
+
+
+@pytest.mark.parametrize("pz", [60.0 * u.MeV, 105.0 * u.MeV, 200.0 * u.MeV])
+def test_mean_energy_loss_follows_range(pz):
+    """Without straggling, path length plus remaining CSDA range is conserved
+
+    The slowest muon stops in the absorber, and the next one leaves it with a small
+    fraction of its range. Both slow down quickly at the end, where the energy loss
+    must be evaluated within the step, and the steps must shrink with the range.
+    """
+
+    def mean_loss(params, key):
+        return params.mean_energy_loss, jnp.zeros(())
+
+    absorber = make_absorber()
+    ys, _ = stochastic_solve(
+        _free_field(),
+        absorber,
+        make_muon(pz),
+        jnp.array([-200.0, 200.0]) * u.mm,
+        jr.key(0),
+        kick=StochasticKick(straggling=energy_loss_kick(mean_loss)),
+    )
+    end = jax.tree.map(lambda a: a[-1], ys)
+    csda_range = absorber.material.csda_range
+    path = min(float(end.kin.p.z), ABSORBER_LENGTH / 2) + ABSORBER_LENGTH / 2
+    total = path + csda_range(end.kin.t.z, end.mass, 1.0)
+    expected = csda_range(pz, end.mass, 1.0)
+    assert bool(end.is_alive()) == (expected > ABSORBER_LENGTH + absorber.min_range)
+    assert total == pytest.approx(expected, rel=1e-3)
+
+
+@pytest.mark.parametrize("pz", [8.0 * u.MeV, 12.0 * u.MeV, 16.0 * u.MeV])
+def test_segment_longer_than_range(pz):
+    """A muon stops within a segment that is several times longer than its range"""
+
+    def mean_loss(params, key):
+        return params.mean_energy_loss, jnp.zeros(())
+
+    absorber = AbsorberCylinder(
+        material=MATERIALS["lithium_hydride_LiH"],
+        radius=ABSORBER_RADIUS,
+        length=ABSORBER_LENGTH,
+        min_range=1e-3 * u.mm,
+        range_fraction=jnp.inf,
+    )
+    start = MuonStateDz.make(
+        position=Cartesian4.make(), momentum=Cartesian3.make(z=pz), q=1
+    )
+    # the first step of the solver is 1 mm
+    assert absorber.material.csda_range(pz, start.mass, 1.0) < 0.5 * u.mm
+    ys, _ = stochastic_solve(
+        _free_field(),
+        absorber,
+        start,
+        jnp.array([0.0, 200.0]) * u.mm,
+        jr.key(0),
+        kick=StochasticKick(straggling=energy_loss_kick(mean_loss)),
+    )
+    assert ys.status[-1] == TrackingStatus.STOPPED_IN_MATERIAL
 
 
 def test_clamped_step_does_not_restart():
